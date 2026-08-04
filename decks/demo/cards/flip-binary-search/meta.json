@@ -1,0 +1,12 @@
+{
+  "id": "c_flip_binary_search",
+  "specVersion": 1,
+  "title": "Binary search: cost and precondition",
+  "topic": "algorithms",
+  "tags": ["searching", "complexity", "fundamentals"],
+  "archetype": "flip",
+  "scheduling": "srs",
+  "randomized": false,
+  "createdAt": "2026-08-04T00:00:00Z",
+  "generator": null
+}

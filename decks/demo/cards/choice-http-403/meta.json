@@ -1,0 +1,12 @@
+{
+  "id": "c_choice_http_403",
+  "specVersion": 1,
+  "title": "HTTP status: authenticated but not allowed",
+  "topic": "web-fundamentals",
+  "tags": ["http", "status-codes"],
+  "archetype": "choice",
+  "scheduling": "srs",
+  "randomized": true,
+  "createdAt": "2026-08-04T00:00:00Z",
+  "generator": null
+}

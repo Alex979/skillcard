@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Flip card</title>
+    <style>
+      /* Fallbacks only — real values arrive as CSS variables in host:init. */
+      :root {
+        --sc-bg: #12131a;
+        --sc-surface: #1b1d27;
+        --sc-surface-alt: #232634;
+        --sc-border: #31344a;
+        --sc-fg: #eceef7;
+        --sc-muted: #9aa0b8;
+        --sc-accent: #7c8cff;
+        --sc-accent-fg: #0d0f16;
+        --sc-radius: 12px;
+        --sc-font: system-ui, sans-serif;
+        --sc-font-mono: ui-monospace, monospace;
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; }
+      body {
+        margin: 0;
+        background: var(--sc-bg);
+        color: var(--sc-fg);
+        font-family: var(--sc-font);
+        font-size: 16px;
+        line-height: 1.55;
+        display: flex;
+      }
+      main {
+        margin: auto;
+        width: min(680px, 100%);
+        padding: 32px 24px;
+        display: flex;
+        flex-direction: column;
+        gap: 20px;
+      }
+      .eyebrow {
+        font-size: 12px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--sc-muted);
+      }
+      .prompt {
+        margin: 0;
+        font-size: 24px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+      .answer {
+        background: var(--sc-surface);
+        border: 1px solid var(--sc-border);
+        border-radius: var(--sc-radius);
+        padding: 18px 20px;
+      }
+      .answer ul { margin: 10px 0 0; padding-left: 20px; }
+      .answer li { margin: 4px 0; }
+      code {
+        font-family: var(--sc-font-mono);
+        background: var(--sc-surface-alt);
+        border-radius: 5px;
+        padding: 1px 5px;
+      }
+      button {
+        font: inherit;
+        cursor: pointer;
+        border-radius: 9px;
+        border: 1px solid var(--sc-border);
+        background: var(--sc-surface-alt);
+        color: var(--sc-fg);
+        padding: 11px 16px;
+      }
+      button:hover { border-color: var(--sc-accent); }
+      button:focus-visible { outline: 2px solid var(--sc-accent); outline-offset: 2px; }
+      #reveal {
+        background: var(--sc-accent);
+        border-color: var(--sc-accent);
+        color: var(--sc-accent-fg);
+        font-weight: 600;
+        align-self: flex-start;
+      }
+      .grades {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 10px;
+      }
+      .grades button b { display: block; font-size: 15px; }
+      .grades button span { font-size: 12px; color: var(--sc-muted); }
+      .hint { font-size: 13px; color: var(--sc-muted); }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="eyebrow" id="eyebrow">Flip card</div>
+
+      <h1 class="prompt">
+        What is the time complexity of binary search, and what must be true of
+        the input for it to be correct?
+      </h1>
+
+      <button id="reveal">Show answer</button>
+
+      <section class="answer" id="answer" hidden>
+        <strong>O(log n)</strong> — each comparison halves the search space.
+        <ul>
+          <li>The sequence must be <em>sorted</em> by the key being searched.</li>
+          <li>
+            It needs <em>random access</em> (<code>O(1)</code> indexing), so it
+            works on arrays but not on a linked list.
+          </li>
+          <li>Space is <code>O(1)</code> iteratively, <code>O(log n)</code> recursively.</li>
+        </ul>
+      </section>
+
+      <div class="grades" id="grades" hidden>
+        <button data-grade="again"><b>Again</b><span>Blank</span></button>
+        <button data-grade="hard"><b>Hard</b><span>Struggled</span></button>
+        <button data-grade="good"><b>Good</b><span>Got it</span></button>
+        <button data-grade="easy"><b>Easy</b><span>Instant</span></button>
+      </div>
+
+      <p class="hint" id="hint" hidden>Keys: 1–4</p>
+    </main>
+
+    <script>
+      (function () {
+        "use strict";
+
+        function send(type, payload) {
+          parent.postMessage({ type: type, payload: payload }, "*");
+        }
+
+        var done = false;
+
+        function complete(grade) {
+          if (done) return;
+          done = true;
+          send("card:complete", {
+            outcome: { grade: grade, detail: "Self-graded: " + grade },
+          });
+        }
+
+        window.addEventListener("message", function (event) {
+          var data = event.data;
+          if (!data || typeof data.type !== "string") return;
+          if (data.type !== "host:init") return;
+
+          var theme = (data.payload && data.payload.theme) || {};
+          for (var name in theme) {
+            if (Object.prototype.hasOwnProperty.call(theme, name)) {
+              document.documentElement.style.setProperty(name, theme[name]);
+            }
+          }
+          var meta = (data.payload && data.payload.meta) || {};
+          if (meta.topic) {
+            document.getElementById("eyebrow").textContent = meta.topic;
+          }
+        });
+
+        function reveal() {
+          document.getElementById("reveal").hidden = true;
+          document.getElementById("answer").hidden = false;
+          document.getElementById("grades").hidden = false;
+          document.getElementById("hint").hidden = false;
+          var first = document.querySelector(".grades button");
+          if (first) first.focus();
+        }
+
+        document.getElementById("reveal").addEventListener("click", reveal);
+
+        document.getElementById("grades").addEventListener("click", function (e) {
+          var btn = e.target.closest("button[data-grade]");
+          if (btn) complete(btn.getAttribute("data-grade"));
+        });
+
+        document.addEventListener("keydown", function (e) {
+          if (document.getElementById("grades").hidden) {
+            if (e.key === " " || e.key === "Enter") {
+              e.preventDefault();
+              reveal();
+            }
+            return;
+          }
+          var grades = ["again", "hard", "good", "easy"];
+          var i = ["1", "2", "3", "4"].indexOf(e.key);
+          if (i >= 0) complete(grades[i]);
+        });
+
+        send("card:ready");
+      })();
+    </script>
+  </body>
+</html>
