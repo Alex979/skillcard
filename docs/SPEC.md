@@ -201,19 +201,33 @@ not an instruction. `ANTHROPIC_API_KEY` is read from the environment (`.env` at
 the project root); without it these two routes answer `503` and every other
 route still works.
 
-**Practice sessions.** A practice queue is an ordinary review session: each completion still writes a `reviews` row and still advances scheduler state. FSRS handles early reviews natively, so practicing a card before it is due is well-defined rather than a special case.
+**Practice sessions.** Practice is free-roam, distinct from review: the user can move back/forward through the queue, skip cards without completing them, and open any single card directly from the deck browser into a practice session. Practice completions write a `reviews` row flagged `practice` (`POST /api/reviews` with `practice: true`) but do **not** advance scheduler state — casual re-visits must not distort the schedule. Review mode remains the committed path: grade → FSRS update → advance.
 
 ## 6. Card generation
 
-Generation is an LLM call with a system prompt containing: the contract (§3), the target archetype's few-shot example, and the user's description. Output is a complete `card.html` + `meta.json`.
+Generation is a two-stage pipeline with a persisted intermediate:
 
-**Validation before a generated card enters the deck:**
+```
+user prompt ─→ brief writer ─→ card brief ─→ card generator ─→ card.html + meta.json
+                                (persisted)      (contract §3 + archetype example)
+```
 
-1. Static checks — `meta.json` parses and conforms; HTML is self-contained (no external `src`/`href`).
-2. Load check — mount in a hidden sandboxed iframe; `card:ready` must arrive within a timeout.
-3. On failure — feed the error back for one automatic regeneration attempt, then surface to the user.
+**The card brief** is the planning artifact: `{ title, objective, archetype, scheduling, interactionSpec, rubric?, randomization? }`. It is stored with the card in `meta.json.generator = { userPrompt, brief, model, createdAt }`, so every card is self-contained: it carries both the prompt that conceived it and the brief that specified it.
 
-Every card also gets a "broken / bad card → regenerate" affordance in the review UI, feeding the previous HTML and the user's complaint back into generation.
+**Two distinct regeneration actions** (this split is the point of the brief):
+
+- **Regenerate** — re-runs the whole pipeline from the original `userPrompt`: a brand-new interpretation, preserving variation.
+- **Fix** — re-runs only the implementation from the existing brief, feeding in the previous HTML and the user's complaint: same concept, repaired execution.
+
+**Prompts are editable files** in `prompts/` (brief writer, card generator, deck orchestrator), loaded per request — tweaking a prompt requires no rebuild or restart. Archetype few-shot examples are the real seed cards read from `decks/` at generation time, not copies embedded in prompt text.
+
+**Single-card flow (journey 1):** `POST /api/generate` streams progress (brief → implementation → checks) and returns the card for **preview** — rendered live in a sandboxed iframe with Keep / Regenerate / Fix. Nothing is saved until Keep. The preview doubles as the load check: `card:ready` must arrive within a timeout (the server has no browser; the previewing client is the validator).
+
+**Deck flow (journey 2):** a deck-orchestrator prompt turns the user's goal into a deck plan — a list of briefs — then the single-card pipeline runs per brief. Deck-mode cards are auto-saved after static checks only (no serial previews); bad cards are repaired via the per-card Fix affordance. Deck modification (journey 3) is deferred.
+
+**Validation:** static checks server-side (`meta.json` parses and conforms; HTML is self-contained — no external `src`/`href`); load check client-side in the preview iframe. On failure, the error feeds one automatic fix attempt, then surfaces to the user.
+
+**Model policy:** generation resolves its model from `SKILLCARD_GENERATE_MODEL` (default `claude-sonnet-5`) — separate from the runtime `SKILLCARD_MODEL` — with its own output budget (16k tokens), since whole cards do not fit the runtime services' 4k clamp.
 
 ## 7. Seed archetypes (v0 deliverable)
 
