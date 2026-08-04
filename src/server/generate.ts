@@ -49,6 +49,52 @@ export function generateMaxTokens(): number {
 /** Planning calls produce prose, not documents — but a ten-card deck plan is long. */
 const PLAN_MAX_TOKENS = 12000;
 
+/**
+ * Whether the implementation stage should ask for extended thinking to be
+ * **off** (SPEC §6 model policy). `max_tokens` caps thinking *plus* output, and
+ * the whole budget is needed for the document: with adaptive thinking left on —
+ * the default on Sonnet 5 — a big card can spend the entire budget reasoning
+ * and return no HTML at all. There is no middle setting to reach for; the
+ * per-request thinking token budget was removed on the current generation, so
+ * thinking is either off or unbounded within `max_tokens`.
+ *
+ * Two models refuse to turn it off: **Fable and Mythos always think**, and an
+ * explicit `thinking: { type: "disabled" }` is a 400 for them at any effort, so
+ * the parameter has to be omitted entirely. They get extra `max_tokens`
+ * headroom instead (see {@link implementationMaxTokens}). Opus accepts
+ * `disabled` at effort high and below, which is what an unset effort means.
+ *
+ * `SKILLCARD_GENERATE_THINKING` overrides the model check for anything this
+ * list has not caught up with yet: `disabled` always sends `disabled`,
+ * `default` never sends the parameter at all. `implementCard` also self-heals
+ * once if the model rejects the parameter outright.
+ */
+export function disablesThinking(model: string = generateModelId()): boolean {
+  const override = process.env.SKILLCARD_GENERATE_THINKING?.trim().toLowerCase();
+  if (override === "disabled") return true;
+  if (override === "default") return false;
+  return !/^claude-(fable|mythos)/i.test(model);
+}
+
+/**
+ * The implementation budget. When thinking cannot be turned off it comes out of
+ * the same cap as the card, so that path gets headroom on top of the SPEC §6
+ * budget rather than a truncated document.
+ */
+function implementationMaxTokens(thinkingDisabled: boolean): number {
+  const budget = generateMaxTokens();
+  return thinkingDisabled ? budget : Math.min(budget + 8000, 32000);
+}
+
+/** A 400 that names `thinking` — i.e. this model will not accept the parameter. */
+function rejectsThinkingParam(err: unknown): boolean {
+  return (
+    err instanceof Anthropic.APIError &&
+    err.status === 400 &&
+    /thinking/i.test(err.message)
+  );
+}
+
 /** Hard ceiling on cards per deck build (SPEC §6, v0). */
 export const MAX_DECK_CARDS = 10;
 
@@ -390,27 +436,45 @@ export async function implementCard(opts: {
     repairRequest: repairSection(opts.previousHtml, opts.complaint),
   });
 
-  const response = await getClient().messages.create({
-    model: generateModelId(),
-    max_tokens: generateMaxTokens(),
-    // `max_tokens` caps thinking *and* the response together, and the whole
-    // budget is needed for the document. With adaptive thinking left on (the
-    // default on Sonnet 5) a big card — an editor plus a test runner — spends
-    // the entire budget reasoning and returns nothing at all. The planning
-    // stages above are where this model gets to think; this stage transcribes
-    // an already-decided design.
-    thinking: { type: "disabled" },
-    messages: [{ role: "user", content: prompt }],
-  });
+  const model = generateModelId();
+
+  // The planning stages are where this model gets to think; the implementation
+  // stage transcribes an already-decided design, so it asks for thinking off
+  // wherever the model allows it (see `disablesThinking`).
+  const call = (thinkingDisabled: boolean) =>
+    getClient().messages.create({
+      model,
+      max_tokens: implementationMaxTokens(thinkingDisabled),
+      ...(thinkingDisabled ? { thinking: { type: "disabled" as const } } : {}),
+      messages: [{ role: "user", content: prompt }],
+    });
+
+  let thinkingDisabled = disablesThinking(model);
+  let response: Anthropic.Message;
+  try {
+    response = await call(thinkingDisabled);
+  } catch (err) {
+    // A model this build has never heard of may refuse to have thinking turned
+    // off. Retry once with the parameter omitted rather than failing the whole
+    // generation over a request-shape mismatch.
+    if (!thinkingDisabled || !rejectsThinkingParam(err)) throw err;
+    console.warn(
+      `[skillcard] ${model} rejected thinking:{type:"disabled"} — retrying with ` +
+        `thinking on and extra max_tokens. Set SKILLCARD_GENERATE_THINKING=default ` +
+        `to skip this round trip. (${(err as Error).message})`,
+    );
+    thinkingDisabled = false;
+    response = await call(false);
+  }
 
   const html = extractHtml(textOf(response));
   if (response.stop_reason === "max_tokens") {
     throw new LlmError(
       502,
       "card_truncated",
-      `The card was cut off at the ${generateMaxTokens()}-token output budget ` +
-        `(${html.length} characters produced). Ask for a simpler card, or raise ` +
-        `SKILLCARD_GENERATE_MAX_TOKENS.`,
+      `The card was cut off at the ${implementationMaxTokens(thinkingDisabled)}-token ` +
+        `output budget (${html.length} characters produced). Ask for a simpler ` +
+        `card, or raise SKILLCARD_GENERATE_MAX_TOKENS.`,
     );
   }
   if (!html) {
