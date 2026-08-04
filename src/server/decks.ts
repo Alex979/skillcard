@@ -16,7 +16,7 @@ export interface IndexedCard {
 
 const SCHEDULING: Scheduling[] = ["srs", "interval", "adhoc"];
 
-function validateMeta(raw: unknown, where: string): CardMeta {
+export function validateMeta(raw: unknown, where: string): CardMeta {
   if (typeof raw !== "object" || raw === null) {
     throw new Error(`${where}: meta.json must be an object`);
   }

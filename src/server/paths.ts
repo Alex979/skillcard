@@ -11,6 +11,8 @@ export const PATHS = {
   root,
   decks: resolve(root, process.env.SKILLCARD_DECKS ?? "decks"),
   data: resolve(root, process.env.SKILLCARD_DATA ?? "data"),
+  /** Generation prompt templates, read fresh per request (SPEC §6). */
+  prompts: resolve(root, process.env.SKILLCARD_PROMPTS ?? "prompts"),
   db: resolve(root, process.env.SKILLCARD_DATA ?? "data", "skillcard.sqlite"),
   webDist: resolve(root, process.env.SKILLCARD_WEB_DIST ?? "dist/web"),
 };

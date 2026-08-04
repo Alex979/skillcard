@@ -22,6 +22,7 @@ import {
   modelId,
   parseLlmBody,
 } from "./llm";
+import { createGenerateApi } from "./generateRoutes";
 
 function summarize(
   db: Database,
@@ -42,10 +43,9 @@ function summarize(
 export function createApi(db: Database, registry: CardRegistry) {
   const api = new Hono();
 
-  // SPEC §5 — deferred to a later milestone; explicitly not implemented in v0.
-  const notImplemented = (c: any) =>
-    c.json({ error: "not_implemented", message: "Not implemented in v0" }, 501);
-  api.all("/generate", notImplemented);
+  // Card generation (SPEC §6): /generate, /generate/fix, /generate/keep,
+  // /generate/deck. Kept in its own module — it is a pipeline, not a route.
+  api.route("/generate", createGenerateApi(registry));
 
   /**
    * `POST /api/llm` — streaming LLM proxy (SPEC §3.6).

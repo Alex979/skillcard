@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
 import type { DeckSummary, QueueItem, QueueMode } from "../shared/types";
 import { getCard, getDecks, getQueue, resetDeck } from "./api";
+import { GeneratePanel } from "./GeneratePanel";
+import { NewDeckPanel } from "./NewDeckPanel";
 import { ReviewSession } from "./ReviewSession";
 
 type View =
   | { kind: "decks" }
   | { kind: "session"; title: string; mode: QueueMode; items: QueueItem[] };
+
+/** Which generation flow is open, if any (SPEC §6). */
+type Generating = { kind: "card"; deckId: string } | { kind: "deck" } | null;
 
 /** Cards that can ever be queued — `adhoc` is launch-only (SPEC §4). */
 const practicable = (deck: DeckSummary) =>
@@ -17,6 +22,7 @@ export function App() {
   const [view, setView] = useState<View>({ kind: "decks" });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [generating, setGenerating] = useState<Generating>(null);
 
   const load = useCallback(() => {
     getDecks()
@@ -107,7 +113,27 @@ export function App() {
         <span className="text-sm text-muted">
           Interactive cards, spaced repetition
         </span>
+        <button
+          className="btn btn-sm ml-auto"
+          onClick={() => setGenerating({ kind: "deck" })}
+        >
+          New deck…
+        </button>
       </header>
+
+      {generating?.kind === "deck" && (
+        <NewDeckPanel onClose={() => setGenerating(null)} onBuilt={load} />
+      )}
+      {generating?.kind === "card" && (
+        <GeneratePanel
+          deckId={generating.deckId}
+          onClose={() => setGenerating(null)}
+          onSaved={() => {
+            setGenerating(null);
+            load();
+          }}
+        />
+      )}
 
       <div className="flex flex-col gap-3">
         {error && (
@@ -216,9 +242,15 @@ export function App() {
                 </div>
               )}
 
-              <div className="mt-auto border-t border-border pt-3">
+              <div className="mt-auto flex items-center gap-2 border-t border-border pt-3">
                 <button
-                  className="btn btn-sm btn-ghost text-muted"
+                  className="btn btn-sm"
+                  onClick={() => setGenerating({ kind: "card", deckId: deck.id })}
+                >
+                  New card…
+                </button>
+                <button
+                  className="btn btn-sm btn-ghost ml-auto text-muted"
                   disabled={pending}
                   onClick={() => onReset(deck)}
                 >

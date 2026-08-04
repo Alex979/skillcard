@@ -59,4 +59,14 @@ for (const url of listenUrls(PORT)) console.log(`[skillcard] listening on ${url}
 // Bind every interface (not just loopback) so the app and the API are reachable
 // from other devices on the LAN — phones hit http://<lan-ip>:PORT directly, and
 // in dev the Vite proxy hits 127.0.0.1:PORT.
-export default { port: PORT, hostname: HOSTNAME, fetch: app.fetch };
+//
+// `idleTimeout` is raised from Bun's 10s default because generation streams
+// (SPEC §6) go quiet for as long as the model takes to write a card — the
+// default cut every one of them off mid-implementation. 255 is Bun's maximum;
+// the generation routes also heartbeat, so the connection is never truly idle.
+export default {
+  port: PORT,
+  hostname: HOSTNAME,
+  idleTimeout: 255,
+  fetch: app.fetch,
+};

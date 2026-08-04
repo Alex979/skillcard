@@ -30,7 +30,8 @@ export interface CardMeta {
   grading?: { rubric?: string; enrich?: boolean };
   llm?: { enabled?: boolean };
   createdAt?: string;
-  generator?: { model?: string; prompt?: string } | null;
+  /** Provenance (SPEC §6); `null` for hand-authored cards. */
+  generator?: CardGenerator | null;
 }
 
 /** SPEC §3.3 */
@@ -157,3 +158,120 @@ export const VERDICT_GRADE: Record<Verdict, Grade> = {
   close: "hard",
   wrong: "again",
 };
+
+/* ------------------------------------------------------------------ */
+/* Card generation (SPEC §6)                                           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The planning artifact produced by the brief writer and consumed by the card
+ * generator. Persisted with the card in `meta.generator.brief`, so a saved card
+ * carries both the prompt that conceived it and the brief that specified it.
+ *
+ * Every field is required on the wire: the brief comes back through a
+ * constrained JSON schema, and optional fields are far less reliable under
+ * constrained decoding than "" / 0 / false sentinels.
+ */
+export interface CardBrief {
+  title: string;
+  objective: string;
+  archetype: Archetype;
+  scheduling: Scheduling;
+  topic: string;
+  tags: string[];
+  interactionSpec: string;
+  /** Grading rubric for `free-response` cards; "" when the card is not AI-graded. */
+  rubric: string;
+  /** What varies per review, derived from the host seed; "" for a static card. */
+  randomization: string;
+  /** Card needs the raw `llm` service at review time. */
+  llm: boolean;
+  /** Only meaningful when `scheduling === "interval"`. */
+  intervalDays: number;
+}
+
+/** Provenance stored at `meta.generator` for generated cards (SPEC §6). */
+export interface CardGenerator {
+  userPrompt: string;
+  brief: CardBrief;
+  model: string;
+  createdAt: string;
+}
+
+/** A deck plan from the deck orchestrator. */
+export interface DeckPlan {
+  deckId: string;
+  deckTitle: string;
+  rationale: string;
+  cards: CardBrief[];
+}
+
+/** `POST /api/generate` — preview a single card. Nothing is saved. */
+export interface GenerateRequest {
+  deckId: string;
+  prompt: string;
+}
+
+/** `POST /api/generate/fix` — re-run only the implementation stage. */
+export interface FixRequest {
+  brief: CardBrief;
+  html: string;
+  complaint: string;
+}
+
+/** `POST /api/generate/keep` — persist a previewed card. */
+export interface KeepRequest {
+  deckId: string;
+  brief: CardBrief;
+  meta: CardMeta;
+  html: string;
+  userPrompt: string;
+}
+
+/** `POST /api/generate/deck` — plan and auto-save a whole deck. */
+export interface GenerateDeckRequest {
+  prompt: string;
+  deckId?: string;
+}
+
+/** Stages a generation run passes through, in order. */
+export type GenerateStage = "brief" | "implementation" | "checks" | "save";
+
+/** `stage` SSE event: the server's progress narration. */
+export interface StageEvent {
+  stage: GenerateStage;
+  status: "start" | "done" | "retry";
+  detail?: string;
+}
+
+/** `result` SSE event from `/api/generate` and `/api/generate/fix`. */
+export interface GenerateResult {
+  brief: CardBrief;
+  meta: CardMeta;
+  html: string;
+  model: string;
+  /** Non-fatal notes, e.g. "repaired one failed check automatically". */
+  warnings: string[];
+}
+
+/** One card's fate in a deck build. */
+export interface DeckCardResult {
+  index: number;
+  title: string;
+  status: "ok" | "failed";
+  cardId?: string;
+  error?: string;
+}
+
+/** `card` SSE event from `/api/generate/deck` — a card entering or leaving the queue. */
+export interface DeckCardProgress extends Omit<DeckCardResult, "status"> {
+  status: "start" | "ok" | "failed";
+}
+
+/** `done` SSE event from `/api/generate/deck`. */
+export interface DeckBuildSummary {
+  deckId: string;
+  saved: number;
+  failed: number;
+  results: DeckCardResult[];
+}

@@ -15,6 +15,8 @@ interface Props {
   theme: Theme;
   onComplete: (outcome: Outcome | undefined) => void;
   onError: (message: string) => void;
+  /** Fired on `card:ready` — the generation preview uses it as the load check. */
+  onReady?: () => void;
 }
 
 /** One decoded SSE block: a named event plus its (joined) data payload. */
@@ -29,7 +31,7 @@ interface SseEvent {
  * chunk. One instance per request, so two concurrent streams can never share
  * a buffer.
  */
-class SseDecoder {
+export class SseDecoder {
   private buffer = "";
 
   push(text: string): SseEvent[] {
@@ -104,14 +106,31 @@ export function CardFrame({
   theme,
   onComplete,
   onError,
+  onReady,
 }: Props) {
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const doneRef = useRef(false);
 
   // Handlers live in a ref so the bridge effect is bound once per card and a
   // parent re-render can never re-arm the "already completed" guard.
-  const handlers = useRef({ onComplete, onError, meta, sessionId, seed, theme });
-  handlers.current = { onComplete, onError, meta, sessionId, seed, theme };
+  const handlers = useRef({
+    onComplete,
+    onError,
+    onReady,
+    meta,
+    sessionId,
+    seed,
+    theme,
+  });
+  handlers.current = {
+    onComplete,
+    onError,
+    onReady,
+    meta,
+    sessionId,
+    seed,
+    theme,
+  };
 
   useEffect(() => {
     doneRef.current = false;
@@ -271,6 +290,7 @@ export function CardFrame({
 
       switch (data.type) {
         case "card:ready":
+          h.onReady?.();
           send("host:init", {
             sessionId: h.sessionId,
             seed: h.seed,
