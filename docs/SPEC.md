@@ -1,0 +1,208 @@
+# Skillcard Technical Specification
+
+Version 0.1 — the contract and architecture the v0 prototype builds against. The [README](../README.md) covers the product vision; this document covers how it works.
+
+## 1. Architecture overview
+
+A single Bun process serves everything:
+
+```
+┌─────────────────────────────────────────────────────┐
+│  Bun + Hono server                                  │
+│                                                     │
+│  • Serves the built React/Vite frontend (static)    │
+│  • /api/* routes: decks, queue, reviews, LLM proxy  │
+│  • SQLite (bun:sqlite): review state, scheduling    │
+│  • Card files on disk: decks/<deck>/cards/<card>/   │
+│  • Holds the Anthropic API key (never the browser)  │
+└─────────────────────────────────────────────────────┘
+        ▲
+        │ HTTP
+┌───────┴─────────────────────────────────────────────┐
+│  Frontend (React + Vite, TypeScript)                │
+│                                                     │
+│  ┌───────────────────────────────┐                  │
+│  │  Card iframe (sandboxed)      │  ← the widget    │
+│  │  postMessage ⇅ host bridge    │                  │
+│  └───────────────────────────────┘                  │
+└─────────────────────────────────────────────────────┘
+```
+
+- **Stack:** TypeScript everywhere. Bun runtime, Hono server, React + Vite frontend, `bun:sqlite` for persistence.
+- **Dev:** Vite dev server with `/api` proxied to Hono (full HMR). **Prod/local app:** Hono serves the built static assets — one process, one port.
+- **Cards on disk, state in SQLite.** Card content is files (inspectable, hand-editable, generator-friendly). The database stores references, review history, and scheduler state — never card content.
+
+## 2. Card package format
+
+A card is a directory:
+
+```
+decks/<deck-id>/cards/<card-id>/
+├── card.html      # the widget — self-contained (inline CSS/JS, data: URIs for assets)
+└── meta.json      # metadata consumed by the platform
+```
+
+### 2.1 `meta.json` schema
+
+```jsonc
+{
+  "id": "c_9f3a...",              // unique card id
+  "specVersion": 1,               // contract version this card targets
+  "title": "Reverse a linked list",
+  "topic": "data-structures",
+  "tags": ["linked-list", "leetcode"],
+
+  "archetype": "code-challenge",  // informational: flip | choice | code-challenge
+                                  // | free-response | explorable | custom
+
+  "scheduling": "srs",            // "srs" | "interval" | "adhoc"
+  "interval": { "days": 7 },      // required iff scheduling == "interval"
+
+  "randomized": true,             // card varies per session via the host-provided seed
+
+  "grading": {                    // optional; enables the host `grade` service
+    "rubric": "Award `good` if the answer covers X and Y...",
+    "enrich": true                // grader appends what the answer missed
+  },
+
+  "llm": {                        // optional; omitted => card gets no LLM access
+    "enabled": true
+  },
+
+  "createdAt": "2026-08-04T00:00:00Z",
+  "generator": {                  // provenance; null for hand-authored cards
+    "model": "claude-fable-5",
+    "prompt": "..."
+  }
+}
+```
+
+## 3. The card contract
+
+### 3.1 Sandbox
+
+Cards render in an `<iframe sandbox="allow-scripts">` — **without** `allow-same-origin`. The card runs in an opaque origin: no cookies, no host storage, no same-origin fetch. Its only channel to the world is `postMessage` with the host. Card HTML is delivered via `srcdoc`. Cards must be self-contained; network access from inside the sandbox is not part of the contract.
+
+### 3.2 Lifecycle
+
+```
+host loads iframe
+  card  → host   card:ready
+  host  → card   host:init { sessionId, seed, theme, meta }
+  ... card runs; may call host services ...
+  card  → host   card:complete { outcome? }
+host tears down iframe, logs review, advances queue
+```
+
+**The only hard requirements on a card:** emit `card:ready` after load, and emit `card:complete` when the session is over. Everything else is optional.
+
+### 3.3 Messages: card → host
+
+| Message | Payload | Purpose |
+|---|---|---|
+| `card:ready` | — | Card is loaded; host responds with `host:init` |
+| `card:complete` | `{ outcome?: Outcome }` | Session over. `outcome` optional (required for `srs` cards) |
+| `card:llm` | `{ requestId, messages, system?, maxTokens? }` | Raw LLM call (streamed back). Requires `llm.enabled` |
+| `card:grade` | `{ requestId, answer }` | Convenience grading call against `grading.rubric` |
+| `card:progress` | `{ note? }` | Optional heartbeat/telemetry (e.g. "ran tests, 2/5 passing") |
+| `card:error` | `{ message }` | Card hit an unrecoverable error; host offers skip/regenerate |
+
+```ts
+type Grade = "again" | "hard" | "good" | "easy";
+
+interface Outcome {
+  grade?: Grade;        // required for srs cards, meaningless otherwise
+  detail?: string;      // human-readable summary ("4/5 tests passed")
+  data?: unknown;       // arbitrary card-specific record, stored with the review
+}
+```
+
+### 3.4 Messages: host → card
+
+| Message | Payload | Purpose |
+|---|---|---|
+| `host:init` | `{ sessionId, seed, theme, meta }` | Session start. `seed` drives randomization; `theme` is a CSS-variable map |
+| `host:llm:chunk` | `{ requestId, text }` | Streaming LLM output |
+| `host:llm:done` | `{ requestId }` | LLM call finished |
+| `host:llm:error` | `{ requestId, message }` | LLM call failed (incl. rate limit) |
+| `host:grade:result` | `{ requestId, verdict, feedback }` | Grading result: `verdict: "right" \| "close" \| "wrong"`, `feedback: string` |
+
+### 3.5 Grades and the scheduler
+
+The scheduler consumes exactly one vocabulary: `again | hard | good | easy` (FSRS's native rating scale). All grading paths normalize into it, by convention:
+
+- **Internally verified** (test runners, correct-option): pass → `good` (or `easy` if flawless/fast), fail → `again`, partial → `hard`.
+- **AI-graded** via the `grade` service: `right` → `good`, `close` → `hard`, `wrong` → `again`. The card may let the user override.
+- **Self-graded**: the card shows the four buttons directly.
+
+Cards with `scheduling: interval` or `adhoc` may omit `grade` entirely; completion is still logged.
+
+### 3.6 Host services
+
+All privileged behavior flows card → host bridge → backend. Cards never hold credentials.
+
+- **`llm`** — raw messages-in, streamed-text-out proxy to `/api/llm`. The server sets the model, caps tokens, and (later, in service mode) enforces auth and rate limits at this single choke point.
+- **`grade`** — wraps `grading.rubric` from `meta.json` plus the user's answer into a structured grading prompt server-side, returns `{ verdict, feedback }`. When `grading.enrich` is true, the standard prompt instructs the grader to add what the answer didn't mention. Cards needing more control drop down to raw `llm`.
+
+The service surface is expected to grow (hints, persistence, TTS). New services must not change the lifecycle contract in §3.2.
+
+## 4. Scheduling
+
+Per-card scheduler state lives in SQLite, keyed by card id:
+
+- **`srs`** — FSRS. Each review's `grade` updates stability/difficulty and computes the next due date.
+- **`interval`** — due every `interval.days` after last completion. No grade math.
+- **`adhoc`** — never due; listed for manual launch.
+
+The review queue for a session: all due `srs` cards (ordered by due date), then due `interval` cards. `adhoc` cards appear only in the deck browser.
+
+### 4.1 Database tables (sketch)
+
+```
+cards      (id, deck_id, path, scheduling, created_at)          -- reference + class, not content
+card_state (card_id, stability, difficulty, due_at, last_review_at)
+reviews    (id, card_id, session_id, started_at, completed_at, grade, detail, data_json)
+```
+
+`meta.json` is the source of truth for card metadata; the `cards` table is an index rebuilt by scanning the deck directory on startup (or on demand).
+
+## 5. HTTP API (v0)
+
+| Route | Purpose |
+|---|---|
+| `GET  /api/decks` | List decks and card summaries |
+| `GET  /api/queue?deck=` | Due cards for a review session |
+| `GET  /api/cards/:id` | Card meta + HTML content |
+| `POST /api/reviews` | Log a completed review (host bridge calls this on `card:complete`) |
+| `POST /api/llm` | LLM proxy (streaming). Serves both the `llm` and `grade` card services |
+| `POST /api/generate` | Generate a new card from a description (same proxy, generation system prompt) |
+
+## 6. Card generation
+
+Generation is an LLM call with a system prompt containing: the contract (§3), the target archetype's few-shot example, and the user's description. Output is a complete `card.html` + `meta.json`.
+
+**Validation before a generated card enters the deck:**
+
+1. Static checks — `meta.json` parses and conforms; HTML is self-contained (no external `src`/`href`).
+2. Load check — mount in a hidden sandboxed iframe; `card:ready` must arrive within a timeout.
+3. On failure — feed the error back for one automatic regeneration attempt, then surface to the user.
+
+Every card also gets a "broken / bad card → regenerate" affordance in the review UI, feeding the previous HTML and the user's complaint back into generation.
+
+## 7. Seed archetypes (v0 deliverable)
+
+Hand-authored proof cards, one per pattern — these double as the few-shot examples for generation:
+
+1. **Flip card** — classic prompt/answer, self-graded (`srs`).
+2. **Multiple choice** — internally verified (`srs`).
+3. **Code challenge** — editor + test runner in a web worker, internally verified (`srs`, `randomized`).
+4. **Free response** — typed answer, AI-graded via the `grade` service with enrichment (`srs`).
+5. **Explorable** — open-ended interactive widget with AI feedback via raw `llm`, no grade (`adhoc`).
+
+## 8. Deferred (explicitly out of v0)
+
+- Auth, rate limiting, multi-user (the LLM proxy is the designed choke point when they arrive)
+- Voice input for free-response cards
+- Non-JS code execution (Pyodide et al.)
+- Card asset directories beyond a single self-contained HTML file
+- Deck import/export and sharing
