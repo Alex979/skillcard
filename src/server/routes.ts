@@ -198,9 +198,10 @@ export function createApi(db: Database, registry: CardRegistry) {
 
   /**
    * `mode=practice` queues every schedulable card in the deck regardless of due
-   * date, so a deck with nothing due can still be drilled. Reviews are logged
-   * and state advances exactly as in a normal session — FSRS handles early
-   * reviews natively. `adhoc` cards stay out of both queues (SPEC §4).
+   * date, so a deck with nothing due can still be drilled. Completions in that
+   * session are logged as practice reviews and leave scheduler state alone
+   * (SPEC §5); `adhoc` cards stay out of both queues (SPEC §4) and are launched
+   * one at a time from the deck browser.
    */
   api.get("/queue", (c) => {
     const deck = c.req.query("deck");
@@ -239,6 +240,15 @@ export function createApi(db: Database, registry: CardRegistry) {
     return c.json(item);
   });
 
+  /**
+   * `POST /api/reviews` — log one completed card session.
+   *
+   * `practice: true` (SPEC §5) is the free-roam path: the review row is written
+   * and flagged, but `applyReview` is skipped entirely, so stability,
+   * difficulty and due date are exactly what they were before. A grade is
+   * therefore optional even for `srs` cards in practice — there is no scheduler
+   * to feed. Review mode is unchanged: grade → FSRS update → advance.
+   */
   api.post("/reviews", async (c) => {
     let body: ReviewRequest;
     try {
@@ -250,6 +260,7 @@ export function createApi(db: Database, registry: CardRegistry) {
     const card = registry.get(body?.cardId ?? "");
     if (!card) return c.json({ error: "not_found", message: "unknown cardId" }, 404);
 
+    const practice = body.practice === true;
     const grade = body.outcome?.grade;
     if (grade !== undefined && !GRADES.includes(grade)) {
       return c.json(
@@ -257,7 +268,7 @@ export function createApi(db: Database, registry: CardRegistry) {
         400,
       );
     }
-    if (card.meta.scheduling === "srs" && grade === undefined) {
+    if (!practice && card.meta.scheduling === "srs" && grade === undefined) {
       return c.json(
         { error: "bad_request", message: "srs cards require outcome.grade" },
         400,
@@ -270,8 +281,9 @@ export function createApi(db: Database, registry: CardRegistry) {
     db.transaction(() => {
       db.prepare(
         `INSERT INTO reviews
-           (id, card_id, session_id, started_at, completed_at, grade, detail, data_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, card_id, session_id, started_at, completed_at, grade, detail,
+            data_json, practice)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         reviewId,
         card.id,
@@ -281,14 +293,16 @@ export function createApi(db: Database, registry: CardRegistry) {
         grade ?? null,
         body.outcome?.detail ?? null,
         body.outcome?.data === undefined ? null : JSON.stringify(body.outcome.data),
+        practice ? 1 : 0,
       );
-      applyReview(db, card.meta, grade as Grade | undefined, now);
+      if (!practice) applyReview(db, card.meta, grade as Grade | undefined, now);
     })();
 
     const state = getState(db, card.id);
     const res: ReviewResponse = {
       ok: true,
       reviewId,
+      practice,
       state: {
         cardId: card.id,
         dueAt: state?.due_at ?? null,

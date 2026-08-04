@@ -62,11 +62,14 @@ export interface QueueItem extends CardSummary {
 }
 
 /**
- * How `/api/queue` picks cards.
- *  - `review`   — only cards that are due (the default).
- *  - `practice` — every `srs`/`interval` card in the deck, due or not. Reviews
- *                 are still logged and state still advances; FSRS handles early
- *                 reviews natively.
+ * How `/api/queue` picks cards, and how the session behaves (SPEC §5).
+ *  - `review`   — only cards that are due (the default). The committed path:
+ *                 grade → FSRS update → advance.
+ *  - `practice` — every `srs`/`interval` card in the deck, due or not, and
+ *                 free-roam: the user can move back/forward and skip cards.
+ *                 Completions are logged with `practice: true` but never touch
+ *                 scheduler state, so casual re-visits can't distort the
+ *                 schedule.
  */
 export type QueueMode = "review" | "practice";
 
@@ -85,11 +88,18 @@ export interface ReviewRequest {
   startedAt?: string;
   completedAt?: string;
   outcome?: Outcome;
+  /**
+   * Free-roam practice completion (SPEC §5): the review is logged and flagged,
+   * but scheduler state is left exactly as it was.
+   */
+  practice?: boolean;
 }
 
 export interface ReviewResponse {
   ok: true;
   reviewId: string;
+  /** True when the review was logged without advancing the scheduler. */
+  practice: boolean;
   state: {
     cardId: string;
     dueAt: string | null;

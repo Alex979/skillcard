@@ -23,7 +23,7 @@ export function getDecks() {
 
 /**
  * `mode: "practice"` queues every schedulable card in the deck regardless of
- * its due date, so a finished deck can still be drilled (SPEC §5).
+ * its due date, so a finished deck can still be drilled free-roam (SPEC §5).
  */
 export function getQueue(deck: string, mode: QueueMode = "review") {
   const params = new URLSearchParams({ deck });
@@ -44,6 +44,10 @@ export function getCard(id: string) {
   );
 }
 
+/**
+ * Log a completed card session. `practice: true` records the review without
+ * advancing the scheduler (SPEC §5).
+ */
 export function postReview(body: ReviewRequest) {
   return fetch("/api/reviews", {
     method: "POST",

@@ -44,14 +44,40 @@ export function openDb(path: string = PATHS.db): Database {
       completed_at  TEXT,
       grade         TEXT,
       detail        TEXT,
-      data_json     TEXT
+      data_json     TEXT,
+      practice      INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE INDEX IF NOT EXISTS idx_cards_deck ON cards(deck_id);
     CREATE INDEX IF NOT EXISTS idx_reviews_card ON reviews(card_id);
   `);
 
+  migrate(db);
+
   return db;
+}
+
+/** Column names of an existing table, for guarded migrations. */
+function columns(db: Database, table: string): Set<string> {
+  const rows = db
+    .query<{ name: string }, []>(`PRAGMA table_info(${table})`)
+    .all();
+  return new Set(rows.map((row) => row.name));
+}
+
+/**
+ * Additive, idempotent schema migrations for databases created by an earlier
+ * build. `CREATE TABLE IF NOT EXISTS` above never alters a table that already
+ * exists, so every column added after v0 needs a guarded `ALTER TABLE` here.
+ */
+function migrate(db: Database) {
+  // SPEC §5 "Practice sessions" — practice completions are logged but must not
+  // move scheduler state, so the row records which mode produced it.
+  if (!columns(db, "reviews").has("practice")) {
+    db.exec(
+      "ALTER TABLE reviews ADD COLUMN practice INTEGER NOT NULL DEFAULT 0",
+    );
+  }
 }
 
 export interface CardRow {
