@@ -98,6 +98,8 @@ host tears down iframe, logs review, advances queue
 
 ### 3.3 Messages: card → host
 
+All bridge messages, both directions, use the envelope `{ type: string, payload?: object }` via `postMessage`. Because the card runs in an opaque origin, the host sends with `targetOrigin: "*"` and authenticates inbound messages by comparing `event.source` to the frame's `contentWindow`.
+
 | Message | Payload | Purpose |
 |---|---|---|
 | `card:ready` | — | Card is loaded; host responds with `host:init` |
@@ -160,7 +162,8 @@ The review queue for a session: all due `srs` cards (ordered by due date), then 
 
 ```
 cards      (id, deck_id, path, scheduling, created_at)          -- reference + class, not content
-card_state (card_id, stability, difficulty, due_at, last_review_at)
+card_state (card_id, stability, difficulty, due_at, last_review_at,
+            elapsed_days, scheduled_days, reps, lapses, state)  -- full FSRS round-trip state
 reviews    (id, card_id, session_id, started_at, completed_at, grade, detail, data_json)
 ```
 
@@ -176,6 +179,7 @@ reviews    (id, card_id, session_id, started_at, completed_at, grade, detail, da
 | `POST /api/reviews` | Log a completed review (host bridge calls this on `card:complete`) |
 | `POST /api/llm` | LLM proxy (streaming). Serves both the `llm` and `grade` card services |
 | `POST /api/generate` | Generate a new card from a description (same proxy, generation system prompt) |
+| `POST /api/reindex` | Rescan `decks/` and rebuild the card index without a restart (state preserved) |
 
 ## 6. Card generation
 
