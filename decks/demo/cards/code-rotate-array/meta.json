@@ -1,0 +1,12 @@
+{
+  "id": "c_code_rotate_array",
+  "specVersion": 1,
+  "title": "Rotate an array to the right",
+  "topic": "arrays",
+  "tags": ["javascript", "arrays", "leetcode"],
+  "archetype": "code-challenge",
+  "scheduling": "srs",
+  "randomized": true,
+  "createdAt": "2026-08-04T00:00:00Z",
+  "generator": null
+}

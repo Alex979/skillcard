@@ -83,6 +83,8 @@ decks/<deck-id>/cards/<card-id>/
 
 Cards render in an `<iframe sandbox="allow-scripts">` — **without** `allow-same-origin`. The card runs in an opaque origin: no cookies, no host storage, no same-origin fetch. Its only channel to the world is `postMessage` with the host. Card HTML is delivered via `srcdoc`. Cards must be self-contained; network access from inside the sandbox is not part of the contract.
 
+Web workers **are** available to cards: `new Worker(URL.createObjectURL(blob))` works from the opaque origin (verified in Chromium), which is what lets a code-challenge card run untrusted user code with a real timeout it can terminate. Cards that rely on this should still degrade to an in-page `Function()` fallback for engines that refuse blob workers.
+
 ### 3.2 Lifecycle
 
 ```
@@ -95,6 +97,8 @@ host tears down iframe, logs review, advances queue
 ```
 
 **The only hard requirements on a card:** emit `card:ready` after load, and emit `card:complete` when the session is over. Everything else is optional.
+
+**Pacing rule:** the user controls navigation. A card must not auto-emit `card:complete` on a timer after showing feedback — once there is anything on screen worth reading (feedback, the correct answer, enrichment), completion waits for an explicit user action (e.g. a Continue button). Instant completion is fine only when the completing click itself is the last interaction (e.g. picking a self-grade).
 
 ### 3.3 Messages: card → host
 
@@ -128,6 +132,13 @@ interface Outcome {
 | `host:llm:done` | `{ requestId }` | LLM call finished |
 | `host:llm:error` | `{ requestId, message }` | LLM call failed (incl. rate limit) |
 | `host:grade:result` | `{ requestId, verdict, feedback }` | Grading result: `verdict: "right" \| "close" \| "wrong"`, `feedback: string` |
+| `host:grade:error` | `{ requestId, message }` | Grading call failed, or the card is not permitted to use the service |
+
+Both services are gated by `meta.json`: `card:llm` requires `llm.enabled`, `card:grade`
+requires `grading.rubric`. A card that asks for a service it was not granted gets the
+matching `:error` message rather than silence. Every service message carries the
+`requestId` the card supplied, so concurrent calls stay distinguishable; a `requestId`
+already in flight is rejected instead of being merged.
 
 ### 3.5 Grades and the scheduler
 
@@ -177,10 +188,18 @@ reviews    (id, card_id, session_id, started_at, completed_at, grade, detail, da
 | `GET  /api/queue?deck=&mode=` | Cards for a review session. `mode=review` (default) returns only due cards; `mode=practice` returns every `srs`/`interval` card in the deck, due or not |
 | `GET  /api/cards/:id` | Card meta + HTML content |
 | `POST /api/reviews` | Log a completed review (host bridge calls this on `card:complete`) |
-| `POST /api/llm` | LLM proxy (streaming). Serves both the `llm` and `grade` card services |
+| `POST /api/llm` | LLM proxy. Body `{ messages, system?, maxTokens? }`; replies with an SSE stream of `chunk` / `done` / `error` events. Serves the `llm` card service |
+| `POST /api/grade` | The `grade` card service. Body `{ cardId, answer }`; loads `grading.rubric` + `enrich` from the card's `meta.json` and returns `{ verdict, feedback }` via a constrained JSON schema |
 | `POST /api/generate` | Generate a new card from a description (same proxy, generation system prompt) |
 | `POST /api/reindex` | Rescan `decks/` and rebuild the card index without a restart (state preserved) |
 | `POST /api/dev/reset?deck=` | Wipe `card_state` and `reviews` for one deck, returning every card to "new". Card files on disk are untouched. `deck` is required |
+
+**Model policy.** Both LLM routes resolve the model server-side from
+`SKILLCARD_MODEL` (default `claude-sonnet-5`) and clamp `max_tokens` to
+`min(requested, 4096)`, defaulting to 1024. A card's `maxTokens` is a request,
+not an instruction. `ANTHROPIC_API_KEY` is read from the environment (`.env` at
+the project root); without it these two routes answer `503` and every other
+route still works.
 
 **Practice sessions.** A practice queue is an ordinary review session: each completion still writes a `reviews` row and still advances scheduler state. FSRS handles early reviews natively, so practicing a card before it is due is well-defined rather than a special case.
 

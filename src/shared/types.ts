@@ -124,3 +124,36 @@ export interface HostInitPayload {
   theme: Theme;
   meta: CardMeta;
 }
+
+/* ------------------------------------------------------------------ */
+/* Host services (SPEC §3.6)                                           */
+/* ------------------------------------------------------------------ */
+
+/** `POST /api/llm` request body. `maxTokens` is a hint; the server caps it. */
+export interface LlmRequestBody {
+  messages: Array<{ role: "user" | "assistant"; content: string }>;
+  system?: string;
+  maxTokens?: number;
+}
+
+/** `POST /api/grade` — the card id identifies the rubric, server-side. */
+export interface GradeRequest {
+  cardId: string;
+  answer: string;
+}
+
+export type Verdict = "right" | "close" | "wrong";
+
+export interface GradeResponse {
+  verdict: Verdict;
+  feedback: string;
+  cardId: string;
+  model: string;
+}
+
+/** SPEC §3.5 — AI verdict → scheduler grade. */
+export const VERDICT_GRADE: Record<Verdict, Grade> = {
+  right: "good",
+  close: "hard",
+  wrong: "again",
+};

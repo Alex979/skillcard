@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { streamSSE } from "hono/streaming";
 import type { Database } from "bun:sqlite";
 import type {
   CardSummary,
@@ -13,6 +14,14 @@ import type {
 import { GRADES } from "../shared/types";
 import type { CardRegistry, IndexedCard } from "./decks";
 import { applyReview, getState, isDue, queueSortKey } from "./scheduler";
+import {
+  describeError,
+  getClient,
+  gradeAnswer,
+  LlmError,
+  modelId,
+  parseLlmBody,
+} from "./llm";
 
 function summarize(
   db: Database,
@@ -36,8 +45,138 @@ export function createApi(db: Database, registry: CardRegistry) {
   // SPEC §5 — deferred to a later milestone; explicitly not implemented in v0.
   const notImplemented = (c: any) =>
     c.json({ error: "not_implemented", message: "Not implemented in v0" }, 501);
-  api.all("/llm", notImplemented);
   api.all("/generate", notImplemented);
+
+  /**
+   * `POST /api/llm` — streaming LLM proxy (SPEC §3.6).
+   *
+   * Body: `{ messages, system?, maxTokens? }`. The server chooses the model
+   * (`SKILLCARD_MODEL`, default `claude-sonnet-5`) and caps `max_tokens`; a
+   * card's `maxTokens` is a request, not an instruction.
+   *
+   * Transport is **SSE** (`text/event-stream`) with three named events:
+   *   event: chunk  data: { "text": "..." }     — one per text delta
+   *   event: done   data: { "stopReason", "usage", "model" }
+   *   event: error  data: { "error", "message" } — mid-stream failure
+   *
+   * Failures that happen *before* the upstream response starts (bad body,
+   * missing key, auth error, rate limit) are returned as ordinary JSON HTTP
+   * errors with a real status code — `messages.create({stream:true})` is
+   * awaited here, so it rejects before a single SSE byte is written. Only a
+   * failure after the stream is open becomes an `error` event.
+   */
+  api.post("/llm", async (c) => {
+    let stream;
+    try {
+      let raw: unknown;
+      try {
+        raw = await c.req.json();
+      } catch {
+        throw new LlmError(400, "bad_request", "invalid JSON body");
+      }
+      const body = parseLlmBody(raw);
+      stream = await getClient().messages.create({
+        model: modelId(),
+        max_tokens: body.maxTokens,
+        ...(body.system ? { system: body.system } : {}),
+        messages: body.messages,
+        stream: true,
+      });
+    } catch (err) {
+      const { status, code, message } = describeError(err);
+      return c.json({ error: code, message }, status as 400);
+    }
+
+    return streamSSE(c, async (sse) => {
+      try {
+        let stopReason: string | null = null;
+        let usage: unknown = null;
+        for await (const event of stream) {
+          if (
+            event.type === "content_block_delta" &&
+            event.delta.type === "text_delta"
+          ) {
+            await sse.writeSSE({
+              event: "chunk",
+              data: JSON.stringify({ text: event.delta.text }),
+            });
+          } else if (event.type === "message_delta") {
+            stopReason = event.delta.stop_reason ?? stopReason;
+            usage = event.usage ?? usage;
+          }
+        }
+        await sse.writeSSE({
+          event: "done",
+          data: JSON.stringify({ model: modelId(), stopReason, usage }),
+        });
+      } catch (err) {
+        const { code, message } = describeError(err);
+        await sse.writeSSE({
+          event: "error",
+          data: JSON.stringify({ error: code, message }),
+        });
+      }
+    });
+  });
+
+  /**
+   * `POST /api/grade` — the `grade` host service (SPEC §3.6).
+   *
+   * Body `{ cardId, answer }`. The rubric is read server-side from the card's
+   * `meta.json` (never trusted from the client), wrapped in the standard
+   * grading prompt, and answered through a constrained JSON schema so the
+   * `{ verdict, feedback }` shape is guaranteed rather than parsed out of
+   * prose. `grading.enrich` adds "say what the answer missed" to the prompt.
+   */
+  api.post("/grade", async (c) => {
+    try {
+      let raw: unknown;
+      try {
+        raw = await c.req.json();
+      } catch {
+        throw new LlmError(400, "bad_request", "invalid JSON body");
+      }
+
+      const body = (raw ?? {}) as { cardId?: unknown; answer?: unknown };
+      if (typeof body.cardId !== "string" || body.cardId.length === 0) {
+        throw new LlmError(400, "bad_request", "cardId must be a non-empty string");
+      }
+      if (typeof body.answer !== "string") {
+        throw new LlmError(400, "bad_request", "answer must be a string");
+      }
+      const answer = body.answer.trim();
+      if (answer.length === 0) {
+        throw new LlmError(400, "bad_request", "answer must not be empty");
+      }
+      if (answer.length > 20000) {
+        throw new LlmError(413, "answer_too_large", "answer exceeds 20000 characters");
+      }
+
+      const card = registry.get(body.cardId);
+      if (!card) throw new LlmError(404, "not_found", `unknown card "${body.cardId}"`);
+
+      const rubric = card.meta.grading?.rubric;
+      if (typeof rubric !== "string" || rubric.trim().length === 0) {
+        throw new LlmError(
+          400,
+          "no_rubric",
+          `card "${card.id}" has no grading.rubric in meta.json, so it cannot be graded`,
+        );
+      }
+
+      const result = await gradeAnswer({
+        rubric,
+        enrich: card.meta.grading?.enrich === true,
+        answer,
+        title: card.meta.title,
+      });
+
+      return c.json({ ...result, cardId: card.id, model: modelId() });
+    } catch (err) {
+      const { status, code, message } = describeError(err);
+      return c.json({ error: code, message }, status as 400);
+    }
+  });
 
   api.get("/decks", (c) => {
     const now = new Date();

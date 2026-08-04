@@ -1,0 +1,16 @@
+{
+  "id": "c_free_response_mvc",
+  "specVersion": 1,
+  "title": "Explain the MVC pattern",
+  "topic": "architecture",
+  "tags": ["patterns", "mvc", "architecture"],
+  "archetype": "free-response",
+  "scheduling": "srs",
+  "randomized": false,
+  "grading": {
+    "rubric": "The learner must explain the Model-View-Controller pattern. Award `right` only if the answer names all three parts and gets each one's responsibility essentially correct: Model = the data plus the domain/business rules that operate on it, independent of how it is displayed; View = the presentation layer that renders the model's state to the user; Controller = accepts user input, interprets it, and updates the model (and selects the view). It should also convey that the point of the split is separation of concerns — the model does not depend on the view, so the same data can drive different presentations and be tested without a UI. Award `close` if the three parts are named but one responsibility is muddled (a very common one: treating the controller as the place where business logic lives, or describing the view as owning the data), or if the parts are right but the answer says nothing about why the separation matters. Award `wrong` if a part is missing, the answer confuses MVC with an unrelated pattern, or it is off-topic. Do not penalize informal wording, missing framework specifics, or the learner not mentioning MVC variants such as MVVM or MVP.",
+    "enrich": true
+  },
+  "createdAt": "2026-08-04T00:00:00Z",
+  "generator": null
+}

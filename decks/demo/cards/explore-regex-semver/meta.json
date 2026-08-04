@@ -1,0 +1,15 @@
+{
+  "id": "c_explore_regex_semver",
+  "specVersion": 1,
+  "title": "Regex playground: version tags",
+  "topic": "regex",
+  "tags": ["regex", "playground"],
+  "archetype": "explorable",
+  "scheduling": "adhoc",
+  "randomized": false,
+  "llm": {
+    "enabled": true
+  },
+  "createdAt": "2026-08-04T00:00:00Z",
+  "generator": null
+}
