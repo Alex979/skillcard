@@ -56,6 +56,12 @@ export function App() {
     }
   };
 
+  /**
+   * Open one card on its own, as a free-roam practice session (SPEC §5). Works
+   * for every scheduling class — `adhoc` cards have no other entry point, and
+   * `srs`/`interval` cards can be revisited this way without the visit
+   * disturbing their schedule.
+   */
   const startCard = async (id: string, title: string) => {
     try {
       const item = await getCard(id);
@@ -170,7 +176,6 @@ export function App() {
 
       <div className="mt-4 grid grid-cols-[repeat(auto-fill,minmax(min(100%,340px),1fr))] items-start gap-4 sm:gap-5">
         {decks?.map((deck) => {
-          const adhoc = deck.cards.filter((c) => c.meta.scheduling === "adhoc");
           const canPractice = practicable(deck) > 0;
           const pending = busy === deck.id;
 
@@ -202,45 +207,33 @@ export function App() {
                 </button>
               </div>
 
+              {/* Every card is launchable on its own, in practice mode — not
+                  just the `adhoc` ones (SPEC §5). */}
               <ul className="flex flex-col gap-2">
                 {deck.cards.map((card) => (
-                  <li
-                    className="flex items-center gap-2 rounded-lg bg-surface-alt px-2.5 py-2"
-                    key={card.id}
-                  >
-                    <span className="min-w-0 flex-1 truncate">
-                      {card.meta.title}
-                    </span>
-                    <span className="tag">{card.meta.archetype ?? "custom"}</span>
-                    <span className="hidden shrink-0 text-[13px] text-muted sm:inline">
-                      {card.meta.scheduling === "adhoc"
-                        ? "on demand"
-                        : card.due
-                          ? "due now"
-                          : `due ${new Date(card.dueAt!).toLocaleString()}`}
-                    </span>
+                  <li key={card.id}>
+                    <button
+                      className="flex w-full cursor-pointer items-center gap-2
+                        rounded-lg border border-transparent bg-surface-alt
+                        px-2.5 py-2 text-left transition-colors hover:border-accent"
+                      onClick={() => startCard(card.id, card.meta.title)}
+                      title={`Practice “${card.meta.title}” on its own`}
+                    >
+                      <span className="min-w-0 flex-1 truncate">
+                        {card.meta.title}
+                      </span>
+                      <span className="tag">{card.meta.archetype ?? "custom"}</span>
+                      <span className="hidden shrink-0 text-[13px] text-muted sm:inline">
+                        {card.meta.scheduling === "adhoc"
+                          ? "on demand"
+                          : card.due
+                            ? "due now"
+                            : `due ${new Date(card.dueAt!).toLocaleString()}`}
+                      </span>
+                    </button>
                   </li>
                 ))}
               </ul>
-
-              {adhoc.length > 0 && (
-                <div className="flex flex-col items-start gap-2">
-                  <h3 className="text-[13px] font-semibold text-muted">
-                    On demand
-                  </h3>
-                  {adhoc.map((card) => (
-                    <button
-                      className="btn btn-sm max-w-full"
-                      key={card.id}
-                      onClick={() => startCard(card.id, card.meta.title)}
-                    >
-                      <span className="truncate">
-                        Launch “{card.meta.title}”
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
 
               <div className="mt-auto flex items-center gap-2 border-t border-border pt-3">
                 <button

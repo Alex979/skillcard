@@ -92,6 +92,7 @@
       .verdict.close { border-left-color: var(--sc-accent); }
       .verdict.wrong { border-left-color: var(--sc-danger); }
       .verdict.failed { border-left-color: var(--sc-danger); }
+      .verdict.teach { border-left-color: var(--sc-accent); }
       .verdict h2 {
         margin: 0;
         font-size: 12px;
@@ -136,6 +137,7 @@
 
       <div class="actions">
         <button class="btn btn-primary" id="submit" type="button">Submit for grading</button>
+        <button class="btn" id="dontKnow" type="button">I don’t know</button>
         <p class="hint" id="hint">Ctrl/⌘ + Enter submits.</p>
       </div>
 
@@ -145,10 +147,12 @@
       </div>
 
       <div class="grades" id="grades" hidden>
-        <p class="hint">
-          Suggested grade — change it if you disagree with the grader.
-        </p>
-        <div class="row" id="gradeRow"></div>
+        <div class="grades" id="gradePick">
+          <p class="hint">
+            Suggested grade — change it if you disagree with the grader.
+          </p>
+          <div class="row" id="gradeRow"></div>
+        </div>
         <div class="row">
           <button class="btn btn-primary" id="continue" type="button">Continue</button>
           <button class="btn" id="retry" type="button">Try again</button>
@@ -179,13 +183,27 @@
           wrong: "Not right",
         };
 
+        /* "I don't know" is not an answer, so it is never graded. The card asks
+           the grade service to teach instead: the rubric on the server is the
+           card's answer material, and this sentinel tells the grader to explain
+           it rather than judge an empty submission. The returned `feedback` is
+           rendered as the explanation and the verdict is ignored — pressing this
+           button always means `again`. */
+        var DONT_KNOW =
+          '(The learner pressed "I don\'t know" — do not grade; explain the ' +
+          "correct answer as a teacher instead. Write the explanation straight " +
+          "to the learner, covering everything the rubric asks for, in a few " +
+          "short sentences.)";
+
         var answerEl = document.getElementById("answer");
         var submitEl = document.getElementById("submit");
+        var dontKnowEl = document.getElementById("dontKnow");
         var hintEl = document.getElementById("hint");
         var verdictEl = document.getElementById("verdict");
         var verdictTitleEl = document.getElementById("verdictTitle");
         var feedbackEl = document.getElementById("feedback");
         var gradesEl = document.getElementById("grades");
+        var gradePickEl = document.getElementById("gradePick");
         var gradeRowEl = document.getElementById("gradeRow");
         var continueEl = document.getElementById("continue");
         var retryEl = document.getElementById("retry");
@@ -195,6 +213,7 @@
         var completed = false;
         var chosenGrade = null;
         var lastVerdict = null;
+        var teaching = false;
 
         GRADES.forEach(function (g) {
           var btn = document.createElement("button");
@@ -230,8 +249,10 @@
           }
 
           attempts += 1;
+          teaching = false;
           pendingId = "grade-" + attempts + "-" + Date.now();
           submitEl.disabled = true;
+          dontKnowEl.disabled = true;
           answerEl.disabled = true;
           gradesEl.hidden = true;
           hintEl.textContent = "Grading…";
@@ -243,6 +264,42 @@
           /* Host service (SPEC §3.6). The rubric lives in meta.json on the
              server; the card only ever sends the answer. */
           send("card:grade", { requestId: pendingId, answer: answer });
+        }
+
+        /* Give up: skip grading entirely and ask to be taught the answer. */
+        function dontKnow() {
+          if (pendingId || completed) return;
+
+          teaching = true;
+          pendingId = "teach-" + Date.now();
+          submitEl.disabled = true;
+          dontKnowEl.disabled = true;
+          answerEl.disabled = true;
+          gradesEl.hidden = true;
+          hintEl.textContent = "";
+          verdictEl.hidden = false;
+          verdictEl.className = "verdict teach";
+          verdictTitleEl.textContent = "The answer";
+          feedbackEl.textContent = "Writing an explanation…";
+
+          send("card:grade", { requestId: pendingId, answer: DONT_KNOW });
+        }
+
+        /* Teach mode: the explanation is the whole point, so there is no grade
+           to pick and no re-grade — Continue records `again`. Pacing rule
+           (SPEC §3.2): the explanation stays up until the user moves on. */
+        function showExplanation(text) {
+          lastVerdict = null;
+          verdictEl.className = "verdict teach";
+          verdictTitleEl.textContent = "The answer";
+          feedbackEl.textContent = text;
+
+          chosenGrade = "again";
+          gradePickEl.hidden = true;
+          retryEl.hidden = true;
+          gradesEl.hidden = false;
+          hintEl.textContent = "";
+          continueEl.focus();
         }
 
         function showResult(verdict, feedback) {
@@ -261,18 +318,35 @@
 
         function showFailure(message) {
           verdictEl.className = "verdict failed";
-          verdictTitleEl.textContent = "Grading failed";
-          feedbackEl.textContent =
-            message + "\n\nYou can try again, or grade yourself and continue.";
-          selectGrade("hard");
+          if (teaching) {
+            verdictTitleEl.textContent = "Explanation unavailable";
+            feedbackEl.textContent =
+              message +
+              "\n\nYou can write an answer instead, or continue — this card " +
+              "will come back sooner.";
+            chosenGrade = "again";
+            gradePickEl.hidden = true;
+          } else {
+            verdictTitleEl.textContent = "Grading failed";
+            feedbackEl.textContent =
+              message + "\n\nYou can try again, or grade yourself and continue.";
+            selectGrade("hard");
+            gradePickEl.hidden = false;
+          }
+          retryEl.hidden = false;
           gradesEl.hidden = false;
           hintEl.textContent = "";
         }
 
         function retry() {
           if (completed || pendingId) return;
+          teaching = false;
+          chosenGrade = null;
           answerEl.disabled = false;
           submitEl.disabled = false;
+          dontKnowEl.disabled = false;
+          gradePickEl.hidden = false;
+          retryEl.hidden = false;
           gradesEl.hidden = true;
           verdictEl.hidden = true;
           hintEl.textContent = "Ctrl/⌘ + Enter submits.";
@@ -285,12 +359,14 @@
           send("card:complete", {
             outcome: {
               grade: chosenGrade,
-              detail:
-                (lastVerdict ? "Graded " + lastVerdict : "Grader unavailable") +
-                " → " + chosenGrade,
+              detail: teaching
+                ? "Didn’t know → again"
+                : (lastVerdict ? "Graded " + lastVerdict : "Grader unavailable") +
+                  " → " + chosenGrade,
               data: {
                 verdict: lastVerdict,
                 grade: chosenGrade,
+                dontKnow: teaching,
                 overridden:
                   lastVerdict !== null &&
                   VERDICT_GRADE[lastVerdict] !== chosenGrade,
@@ -302,6 +378,7 @@
         }
 
         submitEl.addEventListener("click", submit);
+        dontKnowEl.addEventListener("click", dontKnow);
         continueEl.addEventListener("click", complete);
         retryEl.addEventListener("click", retry);
 
@@ -337,7 +414,13 @@
 
           if (data.type === "host:grade:result") {
             pendingId = null;
-            showResult(payload.verdict, payload.feedback || "");
+            if (teaching) {
+              showExplanation(
+                payload.feedback || "No explanation came back.",
+              );
+            } else {
+              showResult(payload.verdict, payload.feedback || "");
+            }
           } else if (
             data.type === "host:grade:error" ||
             data.type === "host:llm:error"
