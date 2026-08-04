@@ -16,4 +16,8 @@ export const PATHS = {
 };
 
 export const PORT = Number(process.env.PORT ?? 5174);
+
+/** Bind all interfaces by default so the LAN (phones, tablets) can reach it. */
+export const HOSTNAME = process.env.HOST ?? "0.0.0.0";
+
 export const IS_PROD = process.env.NODE_ENV === "production";

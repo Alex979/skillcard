@@ -1,17 +1,22 @@
 import { useCallback, useMemo, useState } from "react";
-import type { Outcome, QueueItem } from "../shared/types";
+import type { Outcome, QueueItem, QueueMode } from "../shared/types";
 import { postReview } from "./api";
 import { CardFrame } from "./CardFrame";
-import { CARD_THEME } from "./theme";
+import { readCardTheme } from "./theme";
+import { randomSeed, uid } from "./uid";
 
 interface Props {
   title: string;
   items: QueueItem[];
+  mode?: QueueMode;
   onExit: () => void;
 }
 
-export function ReviewSession({ title, items, onExit }: Props) {
-  const sessionId = useMemo(() => crypto.randomUUID(), []);
+export function ReviewSession({ title, items, mode = "review", onExit }: Props) {
+  // NB: not crypto.randomUUID() — that throws outside a secure context, which
+  // blanked the whole app when opened over plain HTTP on the LAN. See uid.ts.
+  const sessionId = useMemo(() => uid("s_"), []);
+  const theme = useMemo(() => readCardTheme(), []);
   const [index, setIndex] = useState(0);
   const [startedAt, setStartedAt] = useState(() => new Date().toISOString());
   const [error, setError] = useState<string | null>(null);
@@ -20,7 +25,7 @@ export function ReviewSession({ title, items, onExit }: Props) {
 
   const card = items[index];
   const seed = useMemo(
-    () => Math.floor(Math.random() * 2 ** 31),
+    () => randomSeed(),
     // A fresh seed per card mount drives per-session randomization (SPEC §2.1).
     [index, sessionId],
   );
@@ -58,39 +63,46 @@ export function ReviewSession({ title, items, onExit }: Props) {
 
   if (!card) {
     return (
-      <div className="panel done">
-        <h2>All done</h2>
-        <p className="muted">
-          {reviewed === 0
-            ? "Nothing was due in this session."
-            : `${reviewed} card${reviewed === 1 ? "" : "s"} reviewed.`}
-        </p>
-        <button className="btn primary" onClick={onExit}>
-          Back to decks
-        </button>
+      <div className="flex flex-1 items-center justify-center">
+        <div className="panel flex w-full max-w-sm flex-col items-center gap-3 text-center">
+          <h2 className="text-xl font-semibold">All done</h2>
+          <p className="text-muted">
+            {reviewed === 0
+              ? "Nothing was reviewed in this session."
+              : `${reviewed} card${reviewed === 1 ? "" : "s"} reviewed.`}
+          </p>
+          <button className="btn btn-primary" onClick={onExit}>
+            Back to decks
+          </button>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="session">
-      <header className="session-bar">
-        <button className="btn ghost" onClick={onExit}>
+    <div className="flex min-h-0 flex-1 flex-col gap-3">
+      <header className="flex items-center gap-3">
+        <button className="btn btn-sm btn-ghost shrink-0" onClick={onExit}>
           ← Decks
         </button>
-        <div className="session-meta">
-          <strong>{title}</strong>
-          <span className="muted">
+
+        <div className="flex min-w-0 flex-1 flex-col leading-tight">
+          <strong className="truncate">{title}</strong>
+          <span className="truncate text-[13px] text-muted">
             {index + 1} / {items.length} · {card.meta.title}
           </span>
         </div>
-        <span className="tag">{card.meta.scheduling}</span>
+
+        {mode === "practice" && <span className="tag">practice</span>}
+        <span className="tag hidden sm:inline-block">
+          {card.meta.scheduling}
+        </span>
       </header>
 
       {error && (
         <div className="banner">
-          <span>{error}</span>
-          <button className="btn small" onClick={advance}>
+          <span className="min-w-0">{error}</span>
+          <button className="btn btn-sm shrink-0" onClick={advance}>
             Skip card
           </button>
         </div>
@@ -102,12 +114,14 @@ export function ReviewSession({ title, items, onExit }: Props) {
         html={card.html}
         sessionId={sessionId}
         seed={seed}
-        theme={CARD_THEME}
+        theme={theme}
         onComplete={onComplete}
         onError={onError}
       />
 
-      {saving && <div className="saving muted">Saving…</div>}
+      <div className="h-4 shrink-0 text-[13px] text-muted">
+        {saving ? "Saving…" : ""}
+      </div>
     </div>
   );
 }

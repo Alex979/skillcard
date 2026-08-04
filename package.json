@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "bun run --parallel dev:server dev:web",
+    "dev": "concurrently --kill-others --kill-signal SIGTERM --names server,web --prefix-colors blue,magenta \"bun run dev:server\" \"bun run dev:web\"",
     "dev:server": "bun --watch src/server/index.ts",
     "dev:web": "vite",
     "build": "bun run build:web && bun run build:server",
@@ -20,10 +20,13 @@
     "ts-fsrs": "^4.4.1"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "^4.3.3",
     "@types/bun": "^1.1.14",
     "@types/react": "^18.3.17",
     "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^10.0.4",
+    "tailwindcss": "^4.3.3",
     "typescript": "^5.7.2",
     "vite": "^6.0.5"
   }

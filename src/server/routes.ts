@@ -5,6 +5,8 @@ import type {
   DeckSummary,
   Grade,
   QueueItem,
+  QueueMode,
+  ResetResponse,
   ReviewRequest,
   ReviewResponse,
 } from "../shared/types";
@@ -55,14 +57,26 @@ export function createApi(db: Database, registry: CardRegistry) {
     return c.json({ decks, errors: registry.errors });
   });
 
+  /**
+   * `mode=practice` queues every schedulable card in the deck regardless of due
+   * date, so a deck with nothing due can still be drilled. Reviews are logged
+   * and state advances exactly as in a normal session — FSRS handles early
+   * reviews natively. `adhoc` cards stay out of both queues (SPEC §4).
+   */
   api.get("/queue", (c) => {
     const deck = c.req.query("deck");
+    const mode: QueueMode =
+      c.req.query("mode") === "practice" ? "practice" : "review";
     const now = new Date();
     const items: QueueItem[] = registry
       .all()
       .filter((card) => (deck ? card.deckId === deck : true))
       .map((card) => ({ card, state: getState(db, card.id) }))
-      .filter(({ card, state }) => isDue(card.meta, state, now))
+      .filter(({ card, state }) =>
+        mode === "practice"
+          ? card.meta.scheduling !== "adhoc"
+          : isDue(card.meta, state, now),
+      )
       .sort((a, b) => {
         const ka = queueSortKey(a.card.meta, a.state);
         const kb = queueSortKey(b.card.meta, b.state);
@@ -72,7 +86,7 @@ export function createApi(db: Database, registry: CardRegistry) {
         ...summarize(db, card, now),
         html: registry.html(card.id),
       }));
-    return c.json({ deck: deck ?? null, count: items.length, items });
+    return c.json({ deck: deck ?? null, mode, count: items.length, items });
   });
 
   api.get("/cards/:id", (c) => {
@@ -143,6 +157,56 @@ export function createApi(db: Database, registry: CardRegistry) {
         stability: state?.stability ?? null,
         difficulty: state?.difficulty ?? null,
       },
+    };
+    return c.json(res);
+  });
+
+  /**
+   * Wipe scheduler state and review history for one deck, putting every card
+   * back to "new". Card files on disk are never touched. Whole-deck scope only
+   * in v0; a `deck` query param is required so this can't nuke everything by
+   * accident.
+   */
+  api.post("/dev/reset", (c) => {
+    const deck = c.req.query("deck");
+    if (!deck) {
+      return c.json(
+        { error: "bad_request", message: "deck query param is required" },
+        400,
+      );
+    }
+
+    const ids = registry
+      .all()
+      .filter((card) => card.deckId === deck)
+      .map((card) => card.id);
+
+    if (ids.length === 0) {
+      return c.json(
+        { error: "not_found", message: `unknown deck "${deck}"` },
+        404,
+      );
+    }
+
+    const placeholders = ids.map(() => "?").join(",");
+    let clearedReviews = 0;
+    let clearedState = 0;
+
+    db.transaction(() => {
+      clearedReviews = db
+        .prepare(`DELETE FROM reviews WHERE card_id IN (${placeholders})`)
+        .run(...ids).changes;
+      clearedState = db
+        .prepare(`DELETE FROM card_state WHERE card_id IN (${placeholders})`)
+        .run(...ids).changes;
+    })();
+
+    const res: ResetResponse = {
+      ok: true,
+      deck,
+      cards: ids.length,
+      clearedState,
+      clearedReviews,
     };
     return c.json(res);
   });

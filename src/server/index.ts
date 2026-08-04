@@ -1,10 +1,25 @@
 import { Hono } from "hono";
 import { serveStatic } from "hono/bun";
 import { existsSync } from "node:fs";
+import { networkInterfaces } from "node:os";
 import { openDb } from "./db";
 import { CardRegistry } from "./decks";
 import { createApi } from "./routes";
-import { IS_PROD, PATHS, PORT } from "./paths";
+import { HOSTNAME, IS_PROD, PATHS, PORT } from "./paths";
+
+/** Loopback plus every non-internal IPv4 address, for a useful startup log. */
+function listenUrls(port: number): string[] {
+  const urls = [`http://localhost:${port}`];
+  if (HOSTNAME !== "0.0.0.0") return [`http://${HOSTNAME}:${port}`];
+  for (const addrs of Object.values(networkInterfaces())) {
+    for (const addr of addrs ?? []) {
+      if (addr.family === "IPv4" && !addr.internal) {
+        urls.push(`http://${addr.address}:${port}  (LAN)`);
+      }
+    }
+  }
+  return urls;
+}
 
 const db = openDb();
 const registry = new CardRegistry(db);
@@ -39,6 +54,9 @@ if (existsSync(PATHS.webDist)) {
   );
 }
 
-console.log(`[skillcard] listening on http://localhost:${PORT}`);
+for (const url of listenUrls(PORT)) console.log(`[skillcard] listening on ${url}`);
 
-export default { port: PORT, fetch: app.fetch };
+// Bind every interface (not just loopback) so the app and the API are reachable
+// from other devices on the LAN — phones hit http://<lan-ip>:PORT directly, and
+// in dev the Vite proxy hits 127.0.0.1:PORT.
+export default { port: PORT, hostname: HOSTNAME, fetch: app.fetch };

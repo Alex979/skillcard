@@ -105,7 +105,7 @@ export function CardFrame({
   return (
     <iframe
       ref={frameRef}
-      className="card-frame"
+      className="min-h-[420px] w-full flex-1 rounded-card border border-card-border bg-card-bg sm:min-h-[520px]"
       title={meta.title}
       sandbox="allow-scripts"
       srcDoc={html}

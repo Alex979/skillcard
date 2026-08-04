@@ -61,6 +61,24 @@ export interface QueueItem extends CardSummary {
   html: string;
 }
 
+/**
+ * How `/api/queue` picks cards.
+ *  - `review`   — only cards that are due (the default).
+ *  - `practice` — every `srs`/`interval` card in the deck, due or not. Reviews
+ *                 are still logged and state still advances; FSRS handles early
+ *                 reviews natively.
+ */
+export type QueueMode = "review" | "practice";
+
+/** `POST /api/dev/reset?deck=` — deck-scoped progress wipe. */
+export interface ResetResponse {
+  ok: true;
+  deck: string;
+  cards: number;
+  clearedState: number;
+  clearedReviews: number;
+}
+
 export interface ReviewRequest {
   cardId: string;
   sessionId: string;

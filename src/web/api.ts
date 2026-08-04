@@ -1,6 +1,8 @@
 import type {
   DeckSummary,
   QueueItem,
+  QueueMode,
+  ResetResponse,
   ReviewRequest,
   ReviewResponse,
 } from "../shared/types";
@@ -19,9 +21,20 @@ export function getDecks() {
   );
 }
 
-export function getQueue(deck: string) {
-  return fetch(`/api/queue?deck=${encodeURIComponent(deck)}`).then((r) =>
-    json<{ deck: string | null; count: number; items: QueueItem[] }>(r),
+/**
+ * `mode: "practice"` queues every schedulable card in the deck regardless of
+ * its due date, so a finished deck can still be drilled (SPEC §5).
+ */
+export function getQueue(deck: string, mode: QueueMode = "review") {
+  const params = new URLSearchParams({ deck });
+  if (mode !== "review") params.set("mode", mode);
+  return fetch(`/api/queue?${params.toString()}`).then((r) =>
+    json<{
+      deck: string | null;
+      mode: QueueMode;
+      count: number;
+      items: QueueItem[];
+    }>(r),
   );
 }
 
@@ -37,4 +50,11 @@ export function postReview(body: ReviewRequest) {
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   }).then((r) => json<ReviewResponse>(r));
+}
+
+/** Wipe scheduler state and review history for a whole deck. */
+export function resetDeck(deck: string) {
+  return fetch(`/api/dev/reset?deck=${encodeURIComponent(deck)}`, {
+    method: "POST",
+  }).then((r) => json<ResetResponse>(r));
 }

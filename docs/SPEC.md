@@ -174,12 +174,15 @@ reviews    (id, card_id, session_id, started_at, completed_at, grade, detail, da
 | Route | Purpose |
 |---|---|
 | `GET  /api/decks` | List decks and card summaries |
-| `GET  /api/queue?deck=` | Due cards for a review session |
+| `GET  /api/queue?deck=&mode=` | Cards for a review session. `mode=review` (default) returns only due cards; `mode=practice` returns every `srs`/`interval` card in the deck, due or not |
 | `GET  /api/cards/:id` | Card meta + HTML content |
 | `POST /api/reviews` | Log a completed review (host bridge calls this on `card:complete`) |
 | `POST /api/llm` | LLM proxy (streaming). Serves both the `llm` and `grade` card services |
 | `POST /api/generate` | Generate a new card from a description (same proxy, generation system prompt) |
 | `POST /api/reindex` | Rescan `decks/` and rebuild the card index without a restart (state preserved) |
+| `POST /api/dev/reset?deck=` | Wipe `card_state` and `reviews` for one deck, returning every card to "new". Card files on disk are untouched. `deck` is required |
+
+**Practice sessions.** A practice queue is an ordinary review session: each completion still writes a `reviews` row and still advances scheduler state. FSRS handles early reviews natively, so practicing a card before it is due is well-defined rather than a special case.
 
 ## 6. Card generation
 
