@@ -190,7 +190,10 @@ reviews    (id, card_id, session_id, started_at, completed_at, grade, detail, da
 | `POST /api/reviews` | Log a completed review (host bridge calls this on `card:complete`) |
 | `POST /api/llm` | LLM proxy. Body `{ messages, system?, maxTokens? }`; replies with an SSE stream of `chunk` / `done` / `error` events. Serves the `llm` card service |
 | `POST /api/grade` | The `grade` card service. Body `{ cardId, answer }`; loads `grading.rubric` + `enrich` from the card's `meta.json` and returns `{ verdict, feedback }` via a constrained JSON schema |
-| `POST /api/generate` | Generate a new card from a description (same proxy, generation system prompt) |
+| `POST /api/generate` | SSE. Body `{ deckId, prompt }` → `stage`/`brief`/`result`/`error` events plus `ping` heartbeats. Runs the two-stage pipeline and returns a preview; saves nothing |
+| `POST /api/generate/fix` | SSE. Body `{ brief, html, complaint }` → re-runs only the implementation stage from the same brief |
+| `POST /api/generate/keep` | JSON. Body `{ deckId, brief, meta, html, userPrompt }` → static checks → writes the card dir → reindex. 422 on check failure; creates the deck if new |
+| `POST /api/generate/deck` | SSE. Body `{ prompt, deckId? }` → orchestrator plan (≤10 cards) → per-card build (3 concurrent), auto-saved after static checks |
 | `POST /api/reindex` | Rescan `decks/` and rebuild the card index without a restart (state preserved) |
 | `POST /api/dev/reset?deck=` | Wipe `card_state` and `reviews` for one deck, returning every card to "new". Card files on disk are untouched. `deck` is required |
 
@@ -225,9 +228,11 @@ user prompt ─→ brief writer ─→ card brief ─→ card generator ─→ c
 
 **Deck flow (journey 2):** a deck-orchestrator prompt turns the user's goal into a deck plan — a list of briefs — then the single-card pipeline runs per brief. Deck-mode cards are auto-saved after static checks only (no serial previews); bad cards are repaired via the per-card Fix affordance. Deck modification (journey 3) is deferred.
 
-**Validation:** static checks server-side (`meta.json` parses and conforms; HTML is self-contained — no external `src`/`href`); load check client-side in the preview iframe. On failure, the error feeds one automatic fix attempt, then surfaces to the user.
+**`meta.json` is derived from the brief server-side**, not asked of the model — the brief already carries every §2.1 field, so the generator's only job is the HTML. This removes the malformed-metadata failure class entirely.
 
-**Model policy:** generation resolves its model from `SKILLCARD_GENERATE_MODEL` (default `claude-sonnet-5`) — separate from the runtime `SKILLCARD_MODEL` — with its own output budget (16k tokens), since whole cards do not fit the runtime services' 4k clamp.
+**Validation:** static checks server-side (`meta.json` conforms; HTML self-contained — no external `src`/`href`; contains the `card:ready` and `card:complete` signals, so an auto-saved deck-mode card can never be dead on disk); load check client-side in the preview iframe. On failure, the error feeds one automatic fix attempt, then surfaces to the user.
+
+**Model policy:** generation resolves its model from `SKILLCARD_GENERATE_MODEL` (default `claude-sonnet-5`) — separate from the runtime `SKILLCARD_MODEL` — with its own output budget (16k tokens, override via `SKILLCARD_GENERATE_MAX_TOKENS`, capped 32k), since whole cards do not fit the runtime services' 4k clamp. The implementation stage runs with extended thinking disabled where the model permits it: `max_tokens` caps thinking *plus* output, and adaptive thinking can otherwise consume the whole budget and return an empty card. Planning stages (brief writer, deck orchestrator) keep thinking. Models that reject disabling thinking (Fable/Mythos) run the implementation stage with thinking on and extra `max_tokens` headroom instead.
 
 ## 7. Seed archetypes (v0 deliverable)
 
