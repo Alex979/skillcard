@@ -1,6 +1,7 @@
 {
   "id": "c_code_rotate_array",
   "specVersion": 1,
+  "format": "react",
   "title": "Rotate an array to the right",
   "topic": "arrays",
   "tags": ["javascript", "arrays", "leetcode"],

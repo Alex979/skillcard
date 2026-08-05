@@ -125,9 +125,12 @@ export function generateCard(
   return stream("/api/generate", body, events, signal);
 }
 
-/** Same brief, repaired execution. Regenerate is `generateCard` with the same prompt. */
+/**
+ * Same brief, repaired execution. Regenerate is `generateCard` with the same
+ * prompt. `source` is the previewed `card.tsx`; `html` covers a legacy preview.
+ */
 export function fixCard(
-  body: { brief: CardBrief; html: string; complaint: string },
+  body: { brief: CardBrief; source?: string; html?: string; complaint: string },
   events: GenerateEvents,
   signal?: AbortSignal,
 ) {
@@ -150,12 +153,21 @@ export interface KeepResponse {
   path: string;
 }
 
-/** The commit point of journey 1 — the only call that writes a card to disk. */
+/**
+ * The commit point of journey 1 — the only call that writes a card to disk.
+ *
+ * The compiled bundle is deliberately not sent: the server recompiles `source`
+ * and saves the result, so `card.js` on disk is always the build of the
+ * `card.tsx` that passed the checks.
+ */
 export async function keepCard(body: {
   deckId: string;
   brief: CardBrief;
   meta: GenerateResult["meta"];
-  html: string;
+  /** `format: "react"` — the previewed `card.tsx`. */
+  source?: string;
+  /** `format: "html"` — a legacy previewed document. */
+  html?: string;
   userPrompt: string;
 }): Promise<KeepResponse> {
   const res = await fetch("/api/generate/keep", {

@@ -158,7 +158,9 @@ export function ReviewSession({ title, items, mode = "review", onExit }: Props) 
       <CardFrame
         key={`${index}:${card.id}`}
         meta={card.meta}
+        // Exactly one of these is populated, by `card.meta.format`.
         html={card.html}
+        js={card.js}
         sessionId={sessionId}
         seed={seed}
         theme={theme}

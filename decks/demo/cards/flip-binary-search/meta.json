@@ -1,6 +1,7 @@
 {
   "id": "c_flip_binary_search",
   "specVersion": 1,
+  "format": "react",
   "title": "Binary search: cost and precondition",
   "topic": "algorithms",
   "tags": ["searching", "complexity", "fundamentals"],

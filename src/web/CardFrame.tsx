@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   CardMeta,
   GradeResponse,
@@ -9,7 +9,10 @@ import type {
 
 interface Props {
   meta: CardMeta;
-  html: string;
+  /** `format: "html"` (or absent) — the card's complete document. */
+  html?: string;
+  /** `format: "react"` — the compiled `card.js` from `compileCard`. */
+  js?: string;
   sessionId: string;
   seed: number;
   theme: Theme;
@@ -17,6 +20,88 @@ interface Props {
   onError: (message: string) => void;
   /** Fired on `card:ready` — the generation preview uses it as the load check. */
   onReady?: () => void;
+}
+
+/* ------------------------------------------------------------------ */
+/* `format: "react"` — runtime chunks and the srcdoc shell             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * One in-flight-or-settled fetch per chunk, for the life of the page. The
+ * chunks are rebuilt per server boot and are identical for every card, so
+ * fetching `core` once and keeping it costs one request and buys instant
+ * re-renders when the session moves between cards.
+ */
+const chunkCache = new Map<string, Promise<string>>();
+
+function loadRuntimeChunk(chunk: "core" | "three"): Promise<string> {
+  let pending = chunkCache.get(chunk);
+  if (!pending) {
+    pending = fetch(`/api/card-runtime?chunk=${chunk}`)
+      .then(async (res) => {
+        if (!res.ok) throw new Error(await errorMessage(res));
+        return res.text();
+      })
+      .catch((err: unknown) => {
+        // Never cache a failure: a server that has since recovered should work
+        // on the next card without a page reload.
+        chunkCache.delete(chunk);
+        throw err;
+      });
+    chunkCache.set(chunk, pending);
+  }
+  return pending;
+}
+
+/**
+ * Make bundled JS safe to sit inside an inline `<script>`.
+ *
+ * The HTML parser ends a script at the first `</script`, wherever it appears —
+ * including inside a string literal — and `<!--` opens an HTML-like comment
+ * that swallows the rest. Both escapes are inert in JavaScript.
+ */
+function inlineScript(js: string): string {
+  return js.replace(/<\/script/gi, "<\\/script").replace(/<!--/g, "<\\!--");
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+/**
+ * Assemble the document for a react card.
+ *
+ * Order is load-bearing: `core` creates `window.__SC_MODULES` and
+ * `window.__SC_BOOT`, `three` adds to the registry, the card's bundle reads the
+ * registry as it evaluates and leaves its exports on `window.__SC_CARD`, and
+ * only then does `__SC_BOOT` mount it. Every script is inline text — the frame
+ * is an opaque origin and cannot fetch anything.
+ */
+export function buildReactSrcDoc(opts: {
+  title: string;
+  core: string;
+  three?: string;
+  js: string;
+}): string {
+  const three = opts.three
+    ? `<script>${inlineScript(opts.three)}</script>\n`
+    : "";
+  return (
+    `<!doctype html>\n<html lang="en">\n<head>\n` +
+    `<meta charset="utf-8" />\n` +
+    `<meta name="viewport" content="width=device-width, initial-scale=1" />\n` +
+    `<title>${escapeHtml(opts.title)}</title>\n` +
+    `</head>\n<body>\n<div id="sc-root"></div>\n` +
+    `<script>${inlineScript(opts.core)}</script>\n` +
+    three +
+    `<script>${inlineScript(opts.js)}</script>\n` +
+    `<script>window.__SC_BOOT(window.__SC_CARD);</script>\n` +
+    `</body>\n</html>\n`
+  );
 }
 
 /** One decoded SSE block: a named event plus its (joined) data payload. */
@@ -97,10 +182,17 @@ async function errorMessage(res: Response): Promise<string> {
  * `grading.rubric` for `card:grade` — so a card cannot reach a service it
  * wasn't granted. Every in-flight request is keyed by its own `requestId` with
  * its own decoder and AbortController, so concurrent calls never interleave.
+ *
+ * Two card formats share all of that. `format: "html"` (or absent) hands the
+ * card's own document straight to `srcdoc`, exactly as it always has.
+ * `format: "react"` fetches the `@skillcard/kit` vendor chunks and assembles a
+ * document around the compiled bundle — same sandbox, same bridge, same
+ * messages; only the body of the frame is built differently.
  */
 export function CardFrame({
   meta,
   html,
+  js,
   sessionId,
   seed,
   theme,
@@ -110,6 +202,13 @@ export function CardFrame({
 }: Props) {
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const doneRef = useRef(false);
+  const isReact = meta.format === "react";
+
+  // `null` means "still assembling" and only ever happens for react cards; the
+  // legacy path resolves synchronously on the first render.
+  const [srcDoc, setSrcDoc] = useState<string | null>(
+    isReact ? null : (html ?? ""),
+  );
 
   // Handlers live in a ref so the bridge effect is bound once per card and a
   // parent re-render can never re-arm the "already completed" guard.
@@ -131,6 +230,47 @@ export function CardFrame({
     seed,
     theme,
   };
+
+  // Assemble the frame document. Legacy html cards are pass-through; react
+  // cards need the vendor chunks first.
+  useEffect(() => {
+    if (!isReact) {
+      setSrcDoc(html ?? "");
+      return;
+    }
+    if (!js) {
+      handlers.current.onError(
+        'This card is `format: "react"` but carries no compiled bundle.',
+      );
+      return;
+    }
+
+    let cancelled = false;
+    const wantsThree = meta.libs?.includes("three") === true;
+
+    void Promise.all([
+      loadRuntimeChunk("core"),
+      wantsThree ? loadRuntimeChunk("three") : Promise.resolve(undefined),
+    ])
+      .then(([core, three]) => {
+        if (cancelled) return;
+        setSrcDoc(
+          buildReactSrcDoc({ title: handlers.current.meta.title, core, three, js }),
+        );
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        handlers.current.onError(
+          `Could not load the card runtime: ${(err as Error).message}`,
+        );
+      });
+
+    return () => {
+      cancelled = true;
+    };
+    // `meta.id` keys the card; `js` changes when a preview is regenerated.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isReact, html, js, meta.id, meta.libs?.join(",")]);
 
   useEffect(() => {
     doneRef.current = false;
@@ -345,13 +485,28 @@ export function CardFrame({
     // Rebind once per mounted card; `key` on this component forces a remount.
   }, [meta.id]);
 
+  const frameClass =
+    "min-h-[420px] w-full flex-1 rounded-card border border-card-border bg-card-bg sm:min-h-[520px]";
+
+  // Only react cards can be pending. Holding the iframe back until the document
+  // is ready keeps it to a single load, so `card:ready` fires once.
+  if (srcDoc === null) {
+    return (
+      <div
+        className={`${frameClass} flex items-center justify-center text-[13px] text-muted`}
+      >
+        Loading the card runtime…
+      </div>
+    );
+  }
+
   return (
     <iframe
       ref={frameRef}
-      className="min-h-[420px] w-full flex-1 rounded-card border border-card-border bg-card-bg sm:min-h-[520px]"
+      className={frameClass}
       title={meta.title}
       sandbox="allow-scripts"
-      srcDoc={html}
+      srcDoc={srcDoc}
     />
   );
 }

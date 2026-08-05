@@ -1,6 +1,7 @@
 {
   "id": "c_choice_http_403",
   "specVersion": 1,
+  "format": "react",
   "title": "HTTP status: authenticated but not allowed",
   "topic": "web-fundamentals",
   "tags": ["http", "status-codes"],

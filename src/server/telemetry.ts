@@ -275,18 +275,44 @@ export function startTrace(
   return trace;
 }
 
-/** Anthropic `usage` → Langfuse `usageDetails`. Tolerates a missing field. */
+/**
+ * Model `usage` → Langfuse `usageDetails`. Tolerates a missing field.
+ *
+ * Reads the AI SDK's normalized usage object (camelCase, with the cache counts
+ * under `inputTokenDetails`) and falls back to Anthropic's raw snake_case shape,
+ * so a `usage.raw` payload still measures correctly. The *emitted* keys are
+ * unchanged either way — Langfuse dashboards are built on them.
+ *
+ * Note the SDK's `inputTokens` is the total *including* cached tokens, whereas
+ * `input` here has always meant the uncached count (`noCacheTokens`).
+ */
 export function usageDetails(usage: unknown): Record<string, number> {
   const u = (usage ?? {}) as Record<string, unknown>;
-  const num = (value: unknown) => (typeof value === "number" ? value : 0);
-  const input = num(u.input_tokens);
-  const output = num(u.output_tokens);
+  const inputDetails = (u.inputTokenDetails ?? {}) as Record<string, unknown>;
+
+  const first = (...values: unknown[]): number => {
+    for (const value of values) {
+      if (typeof value === "number" && Number.isFinite(value)) return value;
+    }
+    return 0;
+  };
+
+  const cacheRead = first(inputDetails.cacheReadTokens, u.cache_read_input_tokens);
+  const cacheWrite = first(
+    inputDetails.cacheWriteTokens,
+    u.cache_creation_input_tokens,
+  );
+  const input = first(
+    inputDetails.noCacheTokens,
+    u.input_tokens,
+    typeof u.inputTokens === "number"
+      ? Math.max(0, u.inputTokens - cacheRead - cacheWrite)
+      : undefined,
+  );
+  const output = first(u.outputTokens, u.output_tokens);
+
   const details: Record<string, number> = { input, output, total: input + output };
-  if (num(u.cache_read_input_tokens) > 0) {
-    details.cache_read_input_tokens = num(u.cache_read_input_tokens);
-  }
-  if (num(u.cache_creation_input_tokens) > 0) {
-    details.cache_creation_input_tokens = num(u.cache_creation_input_tokens);
-  }
+  if (cacheRead > 0) details.cache_read_input_tokens = cacheRead;
+  if (cacheWrite > 0) details.cache_creation_input_tokens = cacheWrite;
   return details;
 }

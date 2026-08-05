@@ -1,6 +1,7 @@
 {
   "id": "c_explore_regex_semver",
   "specVersion": 1,
+  "format": "react",
   "title": "Regex playground: version tags",
   "topic": "regex",
   "tags": ["regex", "playground"],

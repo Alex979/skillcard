@@ -14,6 +14,7 @@ A single Bun process serves everything:
 │  • /api/* routes: decks, queue, reviews, LLM proxy  │
 │  • SQLite (bun:sqlite): review state, scheduling    │
 │  • Card files on disk: decks/<deck>/cards/<card>/   │
+│  • Compiles card.tsx → card.js (Bun.build)          │
 │  • Holds the Anthropic API key (never the browser)  │
 └─────────────────────────────────────────────────────┘
         ▲
@@ -28,19 +29,31 @@ A single Bun process serves everything:
 └─────────────────────────────────────────────────────┘
 ```
 
-- **Stack:** TypeScript everywhere. Bun runtime, Hono server, React + Vite frontend, `bun:sqlite` for persistence.
+- **Stack:** TypeScript everywhere. Bun runtime, Hono server, React + Vite frontend, `bun:sqlite` for persistence, the Vercel AI SDK (`ai` + `@ai-sdk/anthropic`) for every model call.
 - **Dev:** Vite dev server with `/api` proxied to Hono (full HMR). **Prod/local app:** Hono serves the built static assets — one process, one port.
 - **Cards on disk, state in SQLite.** Card content is files (inspectable, hand-editable, generator-friendly). The database stores references, review history, and scheduler state — never card content.
+- **The server is also the card compiler.** A React card's source is a TSX module; Bun's bundler turns it into the script the sandbox runs. Nothing about that reaches the browser as a build step — the frontend build and the card build are separate concerns sharing a process.
 
 ## 2. Card package format
 
-A card is a directory:
+A card is a directory. Two formats share it, told apart by `meta.format`:
 
 ```
-decks/<deck-id>/cards/<card-id>/
-├── card.html      # the widget — self-contained (inline CSS/JS, data: URIs for assets)
+decks/<deck-id>/cards/<card-id>/          # format: "react" — the current format
+├── card.tsx       # the widget — one TSX module, default-exporting a component
+├── card.js        # its compiled bundle (a build artifact; card.tsx is the truth)
 └── meta.json      # metadata consumed by the platform
+
+decks/<deck-id>/cards/<card-id>/          # format: "html" (or absent) — legacy
+├── card.html      # the widget — self-contained (inline CSS/JS, data: URIs for assets)
+└── meta.json
 ```
+
+**`react` is what everything is authored and generated in.** A card is a React component written against `@skillcard/kit` (§3.7), which is what makes cards composable out of parts rather than out of copied markup, and what lets the runtime — not the card — own the lifecycle.
+
+**`html` remains fully supported for rendering.** An absent `format` means `"html"`; hand-written documents keep working untouched and `/api/generate/keep` still accepts one. Nothing generates them any more.
+
+**Only `decks/demo` is committed.** `decks/*` is otherwise gitignored: a user's decks are local data, not repository content.
 
 ### 2.1 `meta.json` schema
 
@@ -48,6 +61,10 @@ decks/<deck-id>/cards/<card-id>/
 {
   "id": "c_9f3a...",              // unique card id
   "specVersion": 1,               // contract version this card targets
+  "format": "react",              // "react" | "html"; absent means "html"
+  "libs": ["three"],              // allowlisted libraries the compiled card
+                                  // imports — derived from the build, never
+                                  // hand-set; omitted when there are none
   "title": "Reverse a linked list",
   "topic": "data-structures",
   "tags": ["linked-list", "leetcode"],
@@ -77,11 +94,27 @@ decks/<deck-id>/cards/<card-id>/
 }
 ```
 
+### 2.2 Compilation
+
+A `card.tsx` may import from exactly six specifiers and nothing else:
+
+```
+react   react-dom   react-dom/client   react/jsx-runtime   @skillcard/kit   three
+```
+
+There is no relative import, no dynamic `import()`, no URL import. This is not a style rule: the card frame is an opaque origin with no network access (§3.1), so anything the bundle does not already contain can never arrive.
+
+The build resolves every one of those specifiers to a registry the host publishes on `window.__SC_MODULES` before the card script runs, so a compiled card ships with **zero bare imports** and needs no module loader. Anything off the allowlist is a build failure whose message is written for a model, not for a log — it names the offending specifier and lists the legal ones — which is what lets the same error feed the generation repair loop (§6).
+
+**`card.js` is a cache, not a source.** The registry recompiles it whenever it is missing or older than `card.tsx`, so hand-editing a card is "save the `.tsx`, reload" with no build step, and a card that ships without its artifact still renders. The same rebuild syncs `meta.libs`: only the compiler knows which allowlisted libraries a module actually imports, and the host injects vendor chunks from that field, so a hand-edit that adds `three` must move the metadata with it.
+
 ## 3. The card contract
 
 ### 3.1 Sandbox
 
 Cards render in an `<iframe sandbox="allow-scripts">` — **without** `allow-same-origin`. The card runs in an opaque origin: no cookies, no host storage, no same-origin fetch. Its only channel to the world is `postMessage` with the host. Card HTML is delivered via `srcdoc`. Cards must be self-contained; network access from inside the sandbox is not part of the contract.
+
+Both formats reach that frame the same way, and the sandbox is identical for both. An `html` card's own document is handed to `srcdoc` unchanged. A `react` card has no document of its own: the host assembles one around the compiled bundle from locally-served vendor chunks (`GET /api/card-runtime?chunk=core|three`) — `core` is React + ReactDOM + `@skillcard/kit` (~170 KB), and `three` (~720 KB) is injected only when `meta.libs` asks for it, so cards that do not draw pay nothing for it. Every script is inline text and the ordering is load-bearing: the chunks publish the module registry and the boot entry point, the card's bundle reads the registry as it evaluates, and only then is the card mounted. The chunks are fetched by the **host**, once per page — the frame cannot fetch them, which is the whole reason they are inlined.
 
 Web workers **are** available to cards: `new Worker(URL.createObjectURL(blob))` works from the opaque origin (verified in Chromium), which is what lets a code-challenge card run untrusted user code with a real timeout it can terminate. Cards that rely on this should still degrade to an in-page `Function()` fallback for engines that refuse blob workers.
 
@@ -98,11 +131,15 @@ host tears down iframe, logs review, advances queue
 
 **The only hard requirements on a card:** emit `card:ready` after load, and emit `card:complete` when the session is over. Everything else is optional.
 
+For `react` cards the **kit runtime satisfies that contract on the card's behalf**: it applies the host theme and base stylesheet, sends `card:ready` once its listener is live, mounts the default export inside an error boundary that reports a throw as `card:error`, and guards `card:complete` against firing twice. The card's own obligation reduces to one thing — reach `complete()` (§3.7). The wire contract above is unchanged; only who writes it moved.
+
 **Pacing rule:** the user controls navigation. A card must not auto-emit `card:complete` on a timer after showing feedback — once there is anything on screen worth reading (feedback, the correct answer, enrichment), completion waits for an explicit user action (e.g. a Continue button). Instant completion is fine only when the completing click itself is the last interaction (e.g. picking a self-grade).
 
 ### 3.3 Messages: card → host
 
 All bridge messages, both directions, use the envelope `{ type: string, payload?: object }` via `postMessage`. Because the card runs in an opaque origin, the host sends with `targetOrigin: "*"` and authenticates inbound messages by comparing `event.source` to the frame's `contentWindow`.
+
+This protocol is what the platform guarantees. A `react` card does not write it by hand — it reaches exactly these messages through the kit's hooks (§3.7), which is ergonomics, not a second contract.
 
 | Message | Payload | Purpose |
 |---|---|---|
@@ -159,6 +196,18 @@ All privileged behavior flows card → host bridge → backend. Cards never hold
 
 The service surface is expected to grow (hints, persistence, TTS). New services must not change the lifecycle contract in §3.2.
 
+### 3.7 `@skillcard/kit`
+
+The library a `format: "react"` card is written against — the only import besides React and `three` that resolves inside the sandbox. It lives in `src/kit/` and ships to the frame inside the `core` vendor chunk.
+
+- **Runtime** — owns the lifecycle described in §3.2, so no card ever writes `postMessage`.
+- **Hooks** — `useCard()` (the card's handle on the host: `meta`, `seed`, a seeded `rand()`, `complete` / `progress` / `error`, and flags for which services were granted), `useLlm()` and `useGrade()`. These are the whole of a card's connection to the host: they speak §3.3 / §3.4 on its behalf, keyed by `requestId`, with aborts and stale chunks handled.
+- **Seeded randomness** — `mulberry32`, `shuffle`, `pick`, `randInt`, all taking `useCard().rand`, so a `randomized` card replays identically from the host seed.
+- **Components** — `CardShell`, `Button`, `Feedback`, `ChoiceGroup`, `RevealPanel`, `SelfGrade`, `CodeRunner`, `FreeResponse`, `LlmStream`. Pre-built, keyboard-accessible, and the reason one card looks like the next; `CodeRunner` and `FreeResponse` carry a whole archetype's interaction each.
+- **Theming** — plain CSS over the `--sc-*` token map the host sends in `host:init`. A card never hard-codes a colour, font, or radius.
+
+**The kit is a documented API, not just shared code.** Every export carries JSDoc and an entry in `src/kit/manifest.ts` — name, kind, signature, one-line summary, and the file it is defined in. That manifest is the single source for both halves of what the generator knows about the kit (§6): the one-line catalogue rendered into the prompt, and the `view_component` tool that serves an export's full source on demand. Adding an export without adding it to the manifest means the generator never learns it exists.
+
 ## 4. Scheduling
 
 Per-card scheduler state lives in SQLite, keyed by card id:
@@ -186,13 +235,14 @@ reviews    (id, card_id, session_id, started_at, completed_at, grade, detail, da
 |---|---|
 | `GET  /api/decks` | List decks and card summaries |
 | `GET  /api/queue?deck=&mode=` | Cards for a review session. `mode=review` (default) returns only due cards; `mode=practice` returns every `srs`/`interval` card in the deck, due or not |
-| `GET  /api/cards/:id` | Card meta + HTML content |
+| `GET  /api/cards/:id` | Card meta + body: the compiled `card.js` for `react` cards (rebuilt if `card.tsx` is newer), the document for `html` |
+| `GET  /api/card-runtime?chunk=` | A vendor chunk (`core` \| `three`) the host inlines into a react card's frame. Built once per boot, cached by the client for the life of the page |
 | `POST /api/reviews` | Log a completed review (host bridge calls this on `card:complete`) |
 | `POST /api/llm` | LLM proxy. Body `{ messages, system?, maxTokens? }`; replies with an SSE stream of `chunk` / `done` / `error` events. Serves the `llm` card service |
 | `POST /api/grade` | The `grade` card service. Body `{ cardId, answer }`; loads `grading.rubric` + `enrich` from the card's `meta.json` and returns `{ verdict, feedback }` via a constrained JSON schema |
-| `POST /api/generate` | SSE. Body `{ deckId, prompt }` → `stage`/`brief`/`result`/`error` events plus `ping` heartbeats. Runs the two-stage pipeline and returns a preview; saves nothing |
-| `POST /api/generate/fix` | SSE. Body `{ brief, html, complaint }` → re-runs only the implementation stage from the same brief |
-| `POST /api/generate/keep` | JSON. Body `{ deckId, brief, meta, html, userPrompt }` → static checks → writes the card dir → reindex. 422 on check failure; creates the deck if new |
+| `POST /api/generate` | SSE. Body `{ deckId, prompt }` → `stage`/`brief`/`result`/`error` events plus `ping` heartbeats. Runs the two-stage pipeline and returns a preview; saves nothing. The `result` event carries `{ format, source, js }` — the `card.tsx` and the bundle the preview renders |
+| `POST /api/generate/fix` | SSE. Body `{ brief, source, complaint }` → re-runs only the implementation stage from the same brief (`html` is still accepted in place of `source` from an older client) |
+| `POST /api/generate/keep` | JSON. Body `{ deckId, brief, meta, source, userPrompt }` → recompiles server-side → static checks → writes the card dir → reindex. 422 on check failure; creates the deck if new. The client sends **source, not the bundle**, so what lands on disk is provably the build of what was checked |
 | `POST /api/generate/deck` | SSE. Body `{ prompt, deckId? }` → orchestrator plan (≤10 cards) → per-card build (3 concurrent), auto-saved after static checks |
 | `POST /api/reindex` | Rescan `decks/` and rebuild the card index without a restart (state preserved) |
 | `POST /api/dev/reset?deck=` | Wipe `card_state` and `reviews` for one deck, returning every card to "new". Card files on disk are untouched. `deck` is required |
@@ -204,6 +254,17 @@ not an instruction. `ANTHROPIC_API_KEY` is read from the environment (`.env` at
 the project root); without it these two routes answer `503` and every other
 route still works.
 
+**Provider layer.** Every model call in the system goes through the Vercel AI
+SDK (`ai` + `@ai-sdk/anthropic`) rather than a vendor SDK directly. The wire
+shape is unchanged — the Anthropic provider still sends
+`output_config.{effort,format}` and still omits `thinking` unless it is
+explicitly configured — and so is everything cards see: the same SSE `chunk` /
+`done` / `error` events, the same raw stop reasons, the same normalized errors
+(a rate limit still surfaces as a rate limit, never as a generic 500). Two
+things bought the migration: **provider portability**, so experimenting with a
+different model per task later is a provider swap rather than a rewrite, and
+**first-class agentic tool loops**, which §6's implementation stage depends on.
+
 **Practice sessions.** Practice is free-roam, distinct from review: the user can move back/forward through the queue, skip cards without completing them, and open any single card directly from the deck browser into a practice session. Practice completions write a `reviews` row flagged `practice` (`POST /api/reviews` with `practice: true`) but do **not** advance scheduler state — casual re-visits must not distort the schedule. Review mode remains the committed path: grade → FSRS update → advance.
 
 ## 6. Card generation
@@ -211,32 +272,42 @@ route still works.
 Generation is a two-stage pipeline with a persisted intermediate:
 
 ```
-user prompt ─→ brief writer ─→ card brief ─→ card generator ─→ card.html + meta.json
-                                (persisted)      (contract §3 + archetype example)
+user prompt ─→ brief writer ─→ card brief ─→ card generator ─→ card.tsx ─→ card.js + meta.json
+                                (persisted)   (kit catalogue +    (compiled, and the
+                                               archetype example)  compile is a check)
 ```
 
-**The card brief** is the planning artifact: `{ title, objective, archetype, scheduling, interactionSpec, rubric?, randomization? }`. It is stored with the card in `meta.json.generator = { userPrompt, brief, model, createdAt }`, so every card is self-contained: it carries both the prompt that conceived it and the brief that specified it.
+**The card brief** is the planning artifact: `{ title, objective, topic, tags, archetype, scheduling, interactionSpec, llm, rubric?, randomization?, intervalDays? }` (see `BRIEF_SCHEMA` in `src/server/generate.ts` for the authoritative shape). It is stored with the card in `meta.json.generator = { userPrompt, brief, model, createdAt }`, so every card is self-contained: it carries both the prompt that conceived it and the brief that specified it.
 
 **Two distinct regeneration actions** (this split is the point of the brief):
 
 - **Regenerate** — re-runs the whole pipeline from the original `userPrompt`: a brand-new interpretation, preserving variation.
-- **Fix** — re-runs only the implementation from the existing brief, feeding in the previous HTML and the user's complaint: same concept, repaired execution.
+- **Fix** — re-runs only the implementation from the existing brief, feeding in the previous `card.tsx` and the user's complaint: same concept, repaired execution.
 
-**Prompts are editable files** in `prompts/` (brief writer, card generator, deck orchestrator), loaded per request — tweaking a prompt requires no rebuild or restart. Archetype few-shot examples are the real seed cards read from `decks/` at generation time, not copies embedded in prompt text.
+**Prompts are editable files** in `prompts/` (brief writer, card generator, deck orchestrator), loaded per request — tweaking a prompt requires no rebuild or restart. Archetype few-shot examples are the real seed cards read from `decks/` at generation time, not copies embedded in prompt text; all five demo cards are `card.tsx` (§7), so the example is always the format being asked for.
+
+**The implementation stage is an agentic tool loop.** The prompt carries a one-line catalogue of every `@skillcard/kit` export, rendered from the manifest (§3.7), plus one tool — `view_component` — that returns the full source of any single export. The whole kit does not fit in a prompt and most of it is irrelevant to any one card, so the model reads what it is about to build on instead of inferring it: a lookup costs a few thousand tokens, a guessed prop name costs a compile failure and a whole repair round. The loop is capped at 8 steps and the card is whatever the **final** step says. A model that never calls the tool runs exactly as a single-step call always did — the loop is an affordance, not a requirement.
 
 **Single-card flow (journey 1):** `POST /api/generate` streams progress (brief → implementation → checks) and returns the card for **preview** — rendered live in a sandboxed iframe with Keep / Regenerate / Fix. Nothing is saved until Keep. The preview doubles as the load check: `card:ready` must arrive within a timeout (the server has no browser; the previewing client is the validator).
 
 **Deck flow (journey 2):** a deck-orchestrator prompt turns the user's goal into a deck plan — a list of briefs — then the single-card pipeline runs per brief. Deck-mode cards are auto-saved after static checks only (no serial previews); bad cards are repaired via the per-card Fix affordance. Deck modification (journey 3) is deferred.
 
-**`meta.json` is derived from the brief server-side**, not asked of the model — the brief already carries every §2.1 field, so the generator's only job is the HTML. This removes the malformed-metadata failure class entirely.
+**`meta.json` is derived from the brief server-side**, not asked of the model — the brief already carries every §2.1 field, so the generator's only job is the module. This removes the malformed-metadata failure class entirely. `libs` is the one field the brief cannot supply: only the compiler knows which allowlisted libraries the module actually imports, so it is filled in from the build.
 
-**Validation:** static checks server-side (`meta.json` conforms; HTML self-contained — no external `src`/`href`; contains the `card:ready` and `card:complete` signals, so an auto-saved deck-mode card can never be dead on disk); load check client-side in the preview iframe. On failure, the error feeds one automatic fix attempt, then surfaces to the user.
+**Validation:** static checks server-side, then a load check client-side in the preview iframe. The static checks are format-aware, and for a `react` card they are:
 
-**Model policy:** generation resolves its model from `SKILLCARD_GENERATE_MODEL` (default `claude-opus-5`) — separate from the runtime `SKILLCARD_MODEL` — with its own output budget (16k tokens + headroom for thinking, override via `SKILLCARD_GENERATE_MAX_TOKENS`, capped 32k), since whole cards do not fit the runtime services' 4k clamp. Token spend is controlled by **effort, not by disabling thinking**: `SKILLCARD_GENERATE_EFFORT` (default `medium`) is passed as `output_config.effort`, and the `thinking` parameter is never sent, so every model runs its native default. Rationale: quality-critical generation should stay on the Opus tier with effort as the cost lever — Opus at `medium` beats Sonnet at any effort on both cost and quality — and disabling thinking degrades the model where lowering effort does not. Model quirks are handled by omission + one-shot self-heal (effort is rejected by Haiku-tier models; `SKILLCARD_GENERATE_THINKING=disabled` remains as an escape hatch to force the old thinking-off behavior). Every knob is documented in `.env.example`.
+- `meta.json` conforms to §2.1;
+- **the module compiles** — the strictest reviewer in the pipeline, catching syntax errors, unresolved identifiers, and above all an import a sandboxed card cannot have (§2.2);
+- it has a default export, so the runtime has a component to mount;
+- `complete()` is reachable in the source, so the session can end.
+
+Those last two are the same two questions the HTML checks asked — does the host get a card, and can the session end — restated for a format where the runtime owns the lifecycle. Legacy `html` cards keep the original checks (a complete document, self-contained with no external `src`/`href`, carrying the `card:ready` and `card:complete` signals), so an auto-saved deck-mode card of either format can never be dead on disk. On failure the problems feed one automatic fix attempt, then surface to the user; compiler diagnostics are written for the model rather than for a log, and go into the repair complaint verbatim.
+
+**Model policy:** generation resolves its model from `SKILLCARD_GENERATE_MODEL` (default `claude-opus-5`) — separate from the runtime `SKILLCARD_MODEL` — with its own output budget (16k tokens + headroom for thinking, override via `SKILLCARD_GENERATE_MAX_TOKENS`, capped 32k), since whole cards do not fit the runtime services' 4k clamp. Token spend is controlled by **effort, not by disabling thinking**: `SKILLCARD_GENERATE_EFFORT` (default `medium`) is passed as a provider option and reaches the wire as `output_config.effort`, and the `thinking` parameter is never sent, so every model runs its native default. Rationale: quality-critical generation should stay on the Opus tier with effort as the cost lever — Opus at `medium` beats Sonnet at any effort on both cost and quality — and disabling thinking degrades the model where lowering effort does not. Model quirks are handled by omission + one-shot self-heal (effort is rejected by Haiku-tier models; `SKILLCARD_GENERATE_THINKING=disabled` remains as an escape hatch to force the old thinking-off behavior). Every knob is documented in `.env.example`.
 
 ## 7. Seed archetypes (v0 deliverable)
 
-Hand-authored proof cards, one per pattern — these double as the few-shot examples for generation:
+Hand-authored proof cards, one per pattern, in `decks/demo`. All five are `format: "react"` — a `card.tsx` composed from kit components (§3.7) — and they double as the few-shot examples for generation (§6): the generator is shown the real card of the matching archetype, so the example is always a working card in the format being asked for.
 
 1. **Flip card** — classic prompt/answer, self-graded (`srs`).
 2. **Multiple choice** — internally verified (`srs`).
@@ -249,5 +320,6 @@ Hand-authored proof cards, one per pattern — these double as the few-shot exam
 - Auth, rate limiting, multi-user (the LLM proxy is the designed choke point when they arrive)
 - Voice input for free-response cards
 - Non-JS code execution (Pyodide et al.)
-- Card asset directories beyond a single self-contained HTML file
+- Card asset directories. A card is one source file plus its metadata — `card.tsx` (compiled to `card.js`) or a self-contained `card.html` — and binary assets have to be inlined as `data:` URIs either way
+- **Card storage off the filesystem.** `decks/` is the right shape for a local-first tool and the wrong one for a hosted service. Every write already goes through `saveCard` / `CardRegistry`, so moving the backing store is a change behind that seam rather than a change spread through the codebase
 - Deck import/export and sharing

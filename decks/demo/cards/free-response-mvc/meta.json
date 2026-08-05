@@ -1,6 +1,7 @@
 {
   "id": "c_free_response_mvc",
   "specVersion": 1,
+  "format": "react",
   "title": "Explain the MVC pattern",
   "topic": "architecture",
   "tags": ["patterns", "mvc", "architecture"],

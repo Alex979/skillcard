@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { serveStatic } from "hono/bun";
 import { existsSync } from "node:fs";
 import { networkInterfaces } from "node:os";
+import { cardRuntimeRoutes } from "./cardRuntimeRoutes";
 import { openDb } from "./db";
 import { CardRegistry } from "./decks";
 import { createApi } from "./routes";
@@ -41,6 +42,10 @@ app.use("*", async (c, next) => {
 });
 
 app.route("/api", createApi(db, registry));
+
+// The `format: "react"` runtime: vendor chunks the host inlines into the card
+// frame. Mounted before the /api/* catch-all below.
+app.route("/api/card-runtime", cardRuntimeRoutes);
 
 // Rescan on demand (meta.json on disk stays the source of truth).
 app.post("/api/reindex", (c) => c.json(registry.refresh()));

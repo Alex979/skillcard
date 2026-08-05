@@ -1,5 +1,12 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
+import {
+  streamText,
+  type LanguageModel,
+  type ModelMessage,
+  type TextStreamPart,
+  type ToolSet,
+} from "ai";
 import type { Database } from "bun:sqlite";
 import type {
   CardSummary,
@@ -16,14 +23,76 @@ import type { CardRegistry, IndexedCard } from "./decks";
 import { applyReview, getState, isDue, queueSortKey } from "./scheduler";
 import {
   describeError,
-  getClient,
+  getModel,
   gradeAnswer,
   LlmError,
   modelId,
   parseLlmBody,
+  stopReasonOf,
+  toModelMessages,
+  wireUsage,
 } from "./llm";
 import { createGenerateApi } from "./generateRoutes";
 import { noopTrace, startTrace, usageDetails } from "./telemetry";
+
+/**
+ * Start the upstream streaming call and pull parts until it is demonstrably
+ * producing output — or has failed. The AI SDK reports a failed model call as
+ * an `error` part rather than a rejected promise, and it enqueues a synthetic
+ * `start` part before the request is even made; `start-step` is the first part
+ * that only exists once the upstream response has begun.
+ *
+ * Everything pulled here is handed back so the caller can replay it, which is
+ * what keeps a pre-stream failure an ordinary HTTP error instead of an SSE
+ * `error` event nobody can see the status of.
+ */
+async function primeStream(options: {
+  model: LanguageModel;
+  maxOutputTokens: number;
+  instructions?: string;
+  messages: ModelMessage[];
+}) {
+  const result = streamText({
+    ...options,
+    // The SDK's default error handler dumps the whole error to stderr. We
+    // re-throw the `error` part below and report it properly; the dump is noise.
+    onError: () => {},
+  });
+  // `result.stream` tees on every access — take the iterator exactly once.
+  const parts = result.stream[Symbol.asyncIterator]();
+  const buffered: TextStreamPart<ToolSet>[] = [];
+  let ended = false;
+
+  for (;;) {
+    const next = await parts.next();
+    if (next.done) {
+      ended = true;
+      break;
+    }
+    if (next.value.type === "error") throw next.value.error;
+    buffered.push(next.value);
+    if (next.value.type === "start-step" || next.value.type === "text-delta") {
+      break;
+    }
+  }
+
+  return { parts, buffered, ended };
+}
+
+/**
+ * The body a card is delivered with (SPEC §2.1). `format: "react"` ships the
+ * compiled `card.js` — recompiled by the registry if `card.tsx` is newer — and
+ * everything else ships the `card.html` document, exactly as before.
+ */
+async function cardBody(
+  registry: CardRegistry,
+  card: IndexedCard,
+): Promise<Pick<QueueItem, "format" | "html" | "js">> {
+  if (card.meta.format === "react") {
+    return { format: "react", js: await registry.js(card.id) };
+  }
+  return { format: "html", html: registry.html(card.id) };
+}
 
 function summarize(
   db: Database,
@@ -62,12 +131,12 @@ export function createApi(db: Database, registry: CardRegistry) {
    *
    * Failures that happen *before* the upstream response starts (bad body,
    * missing key, auth error, rate limit) are returned as ordinary JSON HTTP
-   * errors with a real status code — `messages.create({stream:true})` is
-   * awaited here, so it rejects before a single SSE byte is written. Only a
-   * failure after the stream is open becomes an `error` event.
+   * errors with a real status code — the upstream stream is primed here, so it
+   * fails before a single SSE byte is written. Only a failure after the stream
+   * is open becomes an `error` event.
    */
   api.post("/llm", async (c) => {
-    let stream;
+    let primed: Awaited<ReturnType<typeof primeStream>>;
     let trace = noopTrace;
     let generation = noopTrace;
     try {
@@ -100,12 +169,11 @@ export function createApi(db: Database, registry: CardRegistry) {
         modelParameters: { maxTokens: body.maxTokens },
       });
 
-      stream = await getClient().messages.create({
-        model: modelId(),
-        max_tokens: body.maxTokens,
-        ...(body.system ? { system: body.system } : {}),
-        messages: body.messages,
-        stream: true,
+      primed = await primeStream({
+        model: getModel(),
+        maxOutputTokens: body.maxTokens,
+        ...(body.system ? { instructions: body.system } : {}),
+        messages: toModelMessages(body.messages),
       });
     } catch (err) {
       const { status, code, message } = describeError(err);
@@ -122,36 +190,45 @@ export function createApi(db: Database, registry: CardRegistry) {
       let text = "";
       try {
         let stopReason: string | null = null;
-        let usage: unknown = null;
-        let inputTokens = 0;
-        for await (const event of stream) {
-          if (
-            event.type === "content_block_delta" &&
-            event.delta.type === "text_delta"
-          ) {
-            text += event.delta.text;
+        let usage: Parameters<typeof wireUsage>[0];
+
+        const handle = async (part: TextStreamPart<ToolSet>) => {
+          if (part.type === "error") throw part.error;
+          if (part.type === "text-delta") {
+            text += part.text;
             await sse.writeSSE({
               event: "chunk",
-              data: JSON.stringify({ text: event.delta.text }),
+              data: JSON.stringify({ text: part.text }),
             });
-          } else if (event.type === "message_start") {
-            inputTokens = event.message.usage?.input_tokens ?? 0;
-          } else if (event.type === "message_delta") {
-            stopReason = event.delta.stop_reason ?? stopReason;
-            usage = event.usage ?? usage;
+          } else if (part.type === "finish-step") {
+            stopReason = stopReasonOf(part.finishReason, part.rawFinishReason);
+            usage = part.usage;
+          } else if (part.type === "finish") {
+            stopReason = stopReasonOf(part.finishReason, part.rawFinishReason);
+            usage ??= part.totalUsage;
           }
+        };
+
+        // Whatever priming already pulled off the stream, then the rest of it.
+        for (const part of primed.buffered) await handle(part);
+        while (!primed.ended) {
+          const next = await primed.parts.next();
+          if (next.done) break;
+          await handle(next.value);
         }
+
         await sse.writeSSE({
           event: "done",
-          data: JSON.stringify({ model: modelId(), stopReason, usage }),
+          data: JSON.stringify({
+            model: modelId(),
+            stopReason,
+            usage: wireUsage(usage),
+          }),
         });
 
-        // `message_start` carries the input tokens, `message_delta` the output
-        // ones; neither event has both.
-        const merged = { input_tokens: inputTokens, ...(usage as object) };
         generation.end({
           output: text,
-          usageDetails: usageDetails(merged),
+          usageDetails: usageDetails(usage),
           metadata: { stopReason },
         });
         trace.end({ output: { chars: text.length, stopReason } });
@@ -267,12 +344,12 @@ export function createApi(db: Database, registry: CardRegistry) {
    * (SPEC §5); `adhoc` cards stay out of both queues (SPEC §4) and are launched
    * one at a time from the deck browser.
    */
-  api.get("/queue", (c) => {
+  api.get("/queue", async (c) => {
     const deck = c.req.query("deck");
     const mode: QueueMode =
       c.req.query("mode") === "practice" ? "practice" : "review";
     const now = new Date();
-    const items: QueueItem[] = registry
+    const queued = registry
       .all()
       .filter((card) => (deck ? card.deckId === deck : true))
       .map((card) => ({ card, state: getState(db, card.id) }))
@@ -285,23 +362,43 @@ export function createApi(db: Database, registry: CardRegistry) {
         const ka = queueSortKey(a.card.meta, a.state);
         const kb = queueSortKey(b.card.meta, b.state);
         return ka[0] - kb[0] || ka[1] - kb[1];
-      })
-      .map(({ card }) => ({
-        ...summarize(db, card, now),
-        html: registry.html(card.id),
-      }));
+      });
+
+    // One card that will not compile must not take the whole queue with it: it
+    // is queued without a body, the frame reports it, and the reason is on
+    // `registry.errors` where every other card-loading failure surfaces.
+    const items: QueueItem[] = await Promise.all(
+      queued.map(async ({ card }) => {
+        const summary = summarize(db, card, now);
+        try {
+          return { ...summary, ...(await cardBody(registry, card)) };
+        } catch (err) {
+          console.error(
+            `[skillcard] could not build ${card.path}: ${(err as Error).message}`,
+          );
+          return { ...summary, format: card.meta.format };
+        }
+      }),
+    );
     return c.json({ deck: deck ?? null, mode, count: items.length, items });
   });
 
-  api.get("/cards/:id", (c) => {
+  api.get("/cards/:id", async (c) => {
     const id = c.req.param("id");
     const card = registry.get(id);
     if (!card) return c.json({ error: "not_found" }, 404);
-    const item: QueueItem = {
-      ...summarize(db, card, new Date()),
-      html: registry.html(id),
-    };
-    return c.json(item);
+    try {
+      const item: QueueItem = {
+        ...summarize(db, card, new Date()),
+        ...(await cardBody(registry, card)),
+      };
+      return c.json(item);
+    } catch (err) {
+      return c.json(
+        { error: "card_build_failed", message: (err as Error).message },
+        500,
+      );
+    }
   });
 
   /**

@@ -13,6 +13,7 @@ import { describeError, LlmError } from "./llm";
 import { normalizeBrief } from "./generate";
 import { noopTrace, startTrace, type TraceSpan } from "./telemetry";
 import {
+  buildAndCheckCard,
   checkCard,
   generateEffort,
   generateMaxTokens,
@@ -101,29 +102,37 @@ function generatorFor(userPrompt: string, brief: CardBrief): CardGenerator {
   };
 }
 
+/** A finished react card: `source` and `js` are guaranteed, not optional. */
+type BuiltCard = GenerateResult & { source: string; js: string };
+
 /**
- * Run the implementation stage and the static checks, with **one** automatic
- * repair attempt when the checks fail (SPEC §6: "the error feeds one automatic
- * fix attempt, then surfaces to the user").
+ * Run the implementation stage and validation, with **one** automatic repair
+ * attempt when validation fails (SPEC §6: "the error feeds one automatic fix
+ * attempt, then surfaces to the user").
+ *
+ * Validation for a react card is the static checks *plus* a real compile, and
+ * the compiler's complaint is written for the model — so a card that imports
+ * something it may not, or does not parse, goes back through exactly the same
+ * repair loop as a card that forgot to call `complete()`.
  */
 async function implementAndCheck(opts: {
   brief: CardBrief;
   registry: CardRegistry;
   userPrompt: string;
   send?: Send;
-  previousHtml?: string;
+  previousSource?: string;
   complaint?: string;
   trace?: TraceSpan;
-}): Promise<GenerateResult> {
+}): Promise<BuiltCard> {
   const { brief, registry, send } = opts;
   const trace = opts.trace ?? noopTrace;
   const warnings: string[] = [];
 
   if (send) await stage(send, { stage: "implementation", status: "start" });
-  let html = await implementCard({
+  let source = await implementCard({
     brief,
     registry,
-    previousHtml: opts.previousHtml,
+    previousSource: opts.previousSource,
     complaint: opts.complaint,
     trace,
   });
@@ -132,28 +141,28 @@ async function implementAndCheck(opts: {
   if (send) await stage(send, { stage: "checks", status: "start" });
   const meta = metaFromBrief(brief, generatorFor(opts.userPrompt, brief));
   const checks = trace.child("static-checks", {
-    input: { htmlChars: html.length, archetype: brief.archetype },
+    input: { sourceChars: source.length, archetype: brief.archetype },
   });
-  let problems = checkCard(meta, html);
+  let { problems, compiled } = await buildAndCheckCard(meta, source);
 
   if (problems.length > 0) {
     const detail = problems.join("; ");
     warnings.push(`Repaired automatically: ${detail}`);
     if (send) await stage(send, { stage: "checks", status: "retry", detail });
-    html = await implementCard({
+    source = await implementCard({
       brief,
       registry,
-      previousHtml: html,
+      previousSource: source,
       complaint:
         "The card failed these automated checks. Fix every one of them and " +
         "change nothing else:\n- " +
         problems.join("\n- "),
       trace,
     });
-    problems = checkCard(meta, html);
+    ({ problems, compiled } = await buildAndCheckCard(meta, source));
   }
 
-  if (problems.length > 0) {
+  if (problems.length > 0 || !compiled) {
     const failure = new LlmError(
       422,
       "checks_failed",
@@ -165,11 +174,29 @@ async function implementAndCheck(opts: {
   }
 
   checks.end({
-    output: { passed: true, problems: [], warnings, repaired: warnings.length > 0 },
+    output: {
+      passed: true,
+      problems: [],
+      warnings,
+      repaired: warnings.length > 0,
+      libs: compiled.libs,
+      jsChars: compiled.js.length,
+    },
   });
 
   if (send) await stage(send, { stage: "checks", status: "done" });
-  return { brief, meta, html, model: generateModelId(), warnings };
+  return {
+    brief,
+    meta,
+    format: "react",
+    source,
+    js: compiled.js,
+    // Legacy field: the `result` event shape is frozen, and an html-format
+    // client reads `html`. React cards have no document of their own.
+    html: "",
+    model: generateModelId(),
+    warnings,
+  };
 }
 
 export function createGenerateApi(registry: CardRegistry) {
@@ -218,7 +245,8 @@ export function createGenerateApi(registry: CardRegistry) {
             output: {
               title: result.meta.title,
               archetype: result.meta.archetype,
-              htmlChars: result.html.length,
+              sourceChars: result.source.length,
+              libs: result.meta.libs ?? [],
               warnings: result.warnings,
             },
           });
@@ -233,21 +261,29 @@ export function createGenerateApi(registry: CardRegistry) {
   });
 
   /**
-   * `POST /api/generate/fix` — body `{ brief, html, complaint }`.
+   * `POST /api/generate/fix` — body `{ brief, source, complaint }`.
    *
    * Re-runs **only** the implementation stage from the existing brief, with the
-   * previous HTML and the complaint in context: same concept, repaired
+   * previous `card.tsx` and the complaint in context: same concept, repaired
    * execution. Regenerate (a fresh interpretation) is the client re-POSTing
    * `/api/generate` with the same prompt — that is the whole point of the split.
+   *
+   * `html` is still accepted in place of `source` so a client holding an older
+   * preview can still ask for a fix; the model is told to write a react card
+   * either way.
    */
   api.post("/fix", async (c) => {
     let brief: CardBrief;
-    let previousHtml: string;
+    let previousSource: string;
     let complaint: string;
     try {
       const body = await readJson(c);
       brief = normalizeBrief(body.brief);
-      previousHtml = asString(body.html, "html", 400_000);
+      previousSource = asString(
+        body.source ?? body.html,
+        "source",
+        400_000,
+      );
       complaint = asString(body.complaint, "complaint");
     } catch (err) {
       const { status, code, message } = describeError(err);
@@ -257,7 +293,11 @@ export function createGenerateApi(registry: CardRegistry) {
     return streamSSE(c, async (sse) => {
       const send = sender((frame) => sse.writeSSE(frame));
       const trace = startTrace("fix-card", {
-        input: { title: brief.title, complaint, previousHtmlChars: previousHtml.length },
+        input: {
+          title: brief.title,
+          complaint,
+          previousSourceChars: previousSource.length,
+        },
         metadata: modelMetadata(),
       });
       try {
@@ -268,13 +308,13 @@ export function createGenerateApi(registry: CardRegistry) {
             registry,
             userPrompt: complaint,
             send,
-            previousHtml,
+            previousSource,
             complaint,
             trace,
           });
           await send("result", result);
           trace.end({
-            output: { htmlChars: result.html.length, warnings: result.warnings },
+            output: { sourceChars: result.source.length, warnings: result.warnings },
           });
         });
       } catch (err) {
@@ -287,11 +327,16 @@ export function createGenerateApi(registry: CardRegistry) {
   });
 
   /**
-   * `POST /api/generate/keep` — body `{ deckId, brief, meta, html, userPrompt }`.
+   * `POST /api/generate/keep` — body `{ deckId, brief, meta, source, userPrompt }`.
    *
-   * The commit point of journey 1: re-runs the static checks server-side (the
-   * client is never trusted to have run them), writes the card package, creates
-   * the deck if it is new, reindexes, and returns the saved card.
+   * The commit point of journey 1: re-runs validation server-side (the client
+   * is never trusted to have run it), writes the card package, creates the deck
+   * if it is new, reindexes, and returns the saved card.
+   *
+   * The client sends **source, not the bundle**: `card.js` is recompiled here
+   * from the `card.tsx` being kept, so what is written to disk is provably the
+   * build of what was checked. A body carrying `html` instead is taken as a
+   * legacy `format: "html"` card and validated the old way.
    *
    * `meta` is rebuilt from the brief rather than taken from the request, so what
    * lands on disk always conforms to §2.1 regardless of what the client sent;
@@ -302,10 +347,16 @@ export function createGenerateApi(registry: CardRegistry) {
       const body = await readJson(c);
       const deckId = safeDeckId(asString(body.deckId, "deckId", 200));
       const brief = normalizeBrief(body.brief);
-      const html = asString(body.html, "html", 400_000);
       const userPrompt = asString(body.userPrompt, "userPrompt");
+      const isReact = typeof body.source === "string";
+      const cardBody = asString(
+        isReact ? body.source : body.html,
+        isReact ? "source" : "html",
+        400_000,
+      );
 
       const meta = metaFromBrief(brief, generatorFor(userPrompt, brief));
+      if (!isReact) delete meta.format;
       const previewed = (body.meta ?? {}) as Partial<CardMeta>;
       if (
         typeof previewed.id === "string" &&
@@ -315,16 +366,20 @@ export function createGenerateApi(registry: CardRegistry) {
         meta.id = previewed.id;
       }
 
-      const problems = checkCard(meta, html);
-      if (problems.length > 0) {
+      const built = isReact
+        ? await buildAndCheckCard(meta, cardBody)
+        : { problems: checkCard(meta, cardBody), compiled: null };
+      if (built.problems.length > 0) {
         throw new LlmError(
           422,
           "checks_failed",
-          `Refusing to save: ${problems.join("; ")}`,
+          `Refusing to save: ${built.problems.join("; ")}`,
         );
       }
 
-      const saved = saveCard({ deckId, meta, html });
+      const saved = isReact
+        ? saveCard({ deckId, meta, source: cardBody, js: built.compiled!.js })
+        : saveCard({ deckId, meta, html: cardBody });
       registry.refresh();
       console.log(`[skillcard] saved generated card ${saved.path}`);
 
@@ -400,7 +455,8 @@ export function createGenerateApi(registry: CardRegistry) {
               const saved = saveCard({
                 deckId: plan.deckId,
                 meta: built.meta,
-                html: built.html,
+                source: built.source,
+                js: built.js,
               });
               const done: DeckCardResult = {
                 index,

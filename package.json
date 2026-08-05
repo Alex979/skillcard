@@ -14,13 +14,15 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.115.0",
+    "@ai-sdk/anthropic": "^4.0.30",
     "@langfuse/otel": "^5.10.0",
     "@langfuse/tracing": "^5.10.0",
     "@opentelemetry/sdk-node": "^0.221.0",
+    "ai": "^7.0.52",
     "hono": "^4.6.14",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "three": "^0.185.1",
     "ts-fsrs": "^4.4.1"
   },
   "devDependencies": {
@@ -28,6 +30,7 @@
     "@types/bun": "^1.1.14",
     "@types/react": "^18.3.17",
     "@types/react-dom": "^18.3.5",
+    "@types/three": "^0.185.4",
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^10.0.4",
     "eruda": "^3.4.3",

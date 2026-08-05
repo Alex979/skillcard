@@ -141,12 +141,17 @@ export function GeneratePanel({ deckId, onClose, onSaved }: Props) {
   const onGenerate = () =>
     start((e, signal) => generateCard({ deckId, prompt: prompt.trim() }, e, signal));
 
+  // A react preview carries its `card.tsx`; a legacy one carries its document.
+  // Both routes take whichever is present and infer the format from it.
+  const cardBody = (r: GenerateResult) =>
+    r.source ? { source: r.source } : { html: r.html };
+
   const onFix = () => {
     if (!result || !complaint.trim()) return;
     const text = complaint.trim();
     setComplaint("");
     start((e, signal) =>
-      fixCard({ brief: result.brief, html: result.html, complaint: text }, e, signal),
+      fixCard({ brief: result.brief, ...cardBody(result), complaint: text }, e, signal),
     );
   };
 
@@ -159,7 +164,7 @@ export function GeneratePanel({ deckId, onClose, onSaved }: Props) {
         deckId,
         brief: result.brief,
         meta: result.meta,
-        html: result.html,
+        ...cardBody(result),
         userPrompt: prompt.trim(),
       });
       onSaved(saved.cardId);
@@ -279,10 +284,14 @@ export function GeneratePanel({ deckId, onClose, onSaved }: Props) {
           {note && <p className="text-[13px] text-muted">{note}</p>}
 
           <div className="flex min-h-[420px] flex-col">
+            {/* `key` includes the compiled bundle so a react preview that is
+                regenerated remounts from scratch rather than reusing a frame
+                that already sent card:ready. */}
             <CardFrame
               key={`${result.meta.id}-${attempt}`}
               meta={result.meta}
               html={result.html}
+              js={result.js}
               sessionId={sessionId}
               seed={seed}
               theme={theme}

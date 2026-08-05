@@ -18,7 +18,7 @@ Because cards are AI-generated, filling a deck takes a description, not an eveni
 
 ## Core concepts
 
-**Cards are widgets under a minimal contract.** A card is a sandboxed HTML page that can do anything internally. The only thing the platform requires is that it signals when a session is over (optionally with a grade). Everything else — editors, canvases, audio, AI conversations — is the card's own business. This one contract is what makes the system composable: the scheduler, the generator, and the review UI all work against it, never against individual card types.
+**Cards are widgets under a minimal contract.** A card is a sandboxed page that can do anything internally. The only thing the platform requires is that it signals when a session is over (optionally with a grade). Everything else — editors, canvases, audio, AI conversations — is the card's own business. This one contract is what makes the system composable: the scheduler, the generator, and the review UI all work against it, never against individual card types.
 
 **AI is in the loop, not just the authoring step.** Cards can talk to an AI backend at review time — to grade fluid answers, give hints, act as a tutor, suggest follow-up challenges, or enrich a correct answer with what you missed. The product isn't just interactive flashcards; it's flashcards with a live teaching layer.
 
@@ -32,7 +32,7 @@ Because cards are AI-generated, filling a deck takes a description, not an eveni
 | `interval` | Resurfaces on a cadence, no grade required | "Practice this pattern weekly" |
 | `adhoc` | Pulled up on demand, never auto-queued | Explorable playgrounds, open-ended practice |
 
-**Cards are inspectable files.** Every card lives on disk as plain HTML + metadata. You can read it, hand-edit it, regenerate it, or share it.
+**Cards are inspectable files.** Every card lives on disk as a single source file plus metadata — a React module, or plain HTML. You can read it, hand-edit it, regenerate it, or share it.
 
 ## Product principles
 

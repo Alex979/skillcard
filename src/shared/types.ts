@@ -16,6 +16,15 @@ export type Archetype =
   | "explorable"
   | "custom";
 
+/**
+ * How a card is delivered.
+ *  - `"html"` — a hand-written `card.html`, self-contained, no build step. The
+ *    original format; absent `format` means this.
+ *  - `"react"` — a `card.tsx` compiled to `card.js`, mounted by the
+ *    `@skillcard/kit` runtime that the host injects around it.
+ */
+export type CardFormat = "html" | "react";
+
 /** SPEC §2.1 — meta.json on disk. */
 export interface CardMeta {
   id: string;
@@ -32,6 +41,14 @@ export interface CardMeta {
   createdAt?: string;
   /** Provenance (SPEC §6); `null` for hand-authored cards. */
   generator?: CardGenerator | null;
+  /** Delivery format. Absent means `"html"` — `specVersion` stays 1 either way. */
+  format?: CardFormat;
+  /**
+   * Allowlisted third-party libraries the compiled card actually imports, e.g.
+   * `["three"]`. Drives which vendor chunks the host injects; omitted or empty
+   * when the card only uses react and the kit.
+   */
+  libs?: string[];
 }
 
 /** SPEC §3.3 */
@@ -58,8 +75,18 @@ export interface DeckSummary {
   cards: CardSummary[];
 }
 
+/**
+ * A queued card plus its body. Exactly one of `html` / `js` is populated,
+ * chosen by `format` (which mirrors `meta.format` — the two never disagree,
+ * and `meta.format` is the one the renderer reads).
+ */
 export interface QueueItem extends CardSummary {
-  html: string;
+  /** Mirrors `meta.format`; absent means `"html"`. */
+  format?: CardFormat;
+  /** `format: "html"` — the complete card document, delivered via `srcdoc`. */
+  html?: string;
+  /** `format: "react"` — the compiled `card.js`, injected into the host shell. */
+  js?: string;
 }
 
 /**
@@ -222,19 +249,33 @@ export interface GenerateRequest {
   prompt: string;
 }
 
-/** `POST /api/generate/fix` — re-run only the implementation stage. */
+/**
+ * `POST /api/generate/fix` — re-run only the implementation stage.
+ *
+ * `source` is the `card.tsx` being repaired; `html` is the legacy equivalent,
+ * still accepted so an older preview can be fixed. Exactly one is needed.
+ */
 export interface FixRequest {
   brief: CardBrief;
-  html: string;
+  source?: string;
+  html?: string;
   complaint: string;
 }
 
-/** `POST /api/generate/keep` — persist a previewed card. */
+/**
+ * `POST /api/generate/keep` — persist a previewed card.
+ *
+ * The bundle is never sent: `source` is recompiled server-side so what lands on
+ * disk is provably the build of what was validated.
+ */
 export interface KeepRequest {
   deckId: string;
   brief: CardBrief;
   meta: CardMeta;
-  html: string;
+  /** `format: "react"` — the `card.tsx` to compile and save. */
+  source?: string;
+  /** `format: "html"` — a legacy complete document. */
+  html?: string;
   userPrompt: string;
 }
 
@@ -258,10 +299,17 @@ export interface StageEvent {
 export interface GenerateResult {
   brief: CardBrief;
   meta: CardMeta;
+  /** `format: "html"` cards; `""` for react cards. */
   html: string;
   model: string;
   /** Non-fatal notes, e.g. "repaired one failed check automatically". */
   warnings: string[];
+  /** Mirrors `meta.format`; absent means `"html"`. */
+  format?: CardFormat;
+  /** `format: "react"` — the model-authored `card.tsx`. */
+  source?: string;
+  /** `format: "react"` — the compiled `card.js` the preview renders. */
+  js?: string;
 }
 
 /** One card's fate in a deck build. */

@@ -10,6 +10,12 @@ const WEB_PORT = Number(process.env.WEB_PORT ?? 5173);
 export default defineConfig(({ command }) => ({
   root: resolve(__dirname, "src/web"),
   plugins: [react(), tailwindcss()],
+  resolve: {
+    // Mirrors the tsconfig path, so anything under src/ can import the kit by
+    // its package name. The SPA itself does not — the kit ships to cards via
+    // the server-built vendor chunk, never through this bundle.
+    alias: { "@skillcard/kit": resolve(__dirname, "src/kit/index.ts") },
+  },
   server: {
     port: WEB_PORT,
     // Never silently fall forward to the next free port: the port after this

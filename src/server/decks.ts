@@ -1,8 +1,15 @@
-import { readdirSync, readFileSync, existsSync, statSync } from "node:fs";
+import {
+  readdirSync,
+  readFileSync,
+  existsSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join, relative } from "node:path";
 import type { Database } from "bun:sqlite";
 import type { CardMeta, Scheduling } from "../shared/types";
 import { PATHS } from "./paths";
+import { compileCard } from "./cardBuild";
 
 export interface IndexedCard {
   id: string;
@@ -39,7 +46,20 @@ export function validateMeta(raw: unknown, where: string): CardMeta {
   return m as CardMeta;
 }
 
-/** Walk `decks/<deck>/cards/<card>/` and parse every meta.json found. */
+/** The file that has to exist next to a `meta.json`, given its format. */
+export function bodyFileFor(meta: CardMeta): "card.tsx" | "card.html" {
+  return meta.format === "react" ? "card.tsx" : "card.html";
+}
+
+/**
+ * Walk `decks/<deck>/cards/<card>/` and parse every meta.json found.
+ *
+ * A card is indexed when its metadata is valid and its **source** is present:
+ * `card.tsx` for `format: "react"`, `card.html` otherwise. `card.js` is
+ * deliberately not required — it is a build artifact, and the registry rebuilds
+ * it on demand, so a card whose compiled bundle was never committed (or was
+ * deleted) is still a perfectly good card.
+ */
 export function scanDecks(decksDir: string = PATHS.decks): {
   cards: IndexedCard[];
   errors: string[];
@@ -58,14 +78,14 @@ export function scanDecks(decksDir: string = PATHS.decks): {
       if (!cardEntry.isDirectory()) continue;
       const dir = join(cardsDir, cardEntry.name);
       const metaPath = join(dir, "meta.json");
-      const htmlPath = join(dir, "card.html");
       try {
         if (!existsSync(metaPath)) throw new Error("missing meta.json");
-        if (!existsSync(htmlPath)) throw new Error("missing card.html");
         const meta = validateMeta(
           JSON.parse(readFileSync(metaPath, "utf8")),
           `${deckId}/${cardEntry.name}`,
         );
+        const body = bodyFileFor(meta);
+        if (!existsSync(join(dir, body))) throw new Error(`missing ${body}`);
         cards.push({
           id: meta.id,
           deckId,
@@ -124,17 +144,33 @@ export function reindex(db: Database, decksDir: string = PATHS.decks) {
   return { cards, errors };
 }
 
+/** Last-modified time in ms, or `null` when the file is not there. */
+function mtime(path: string): number | null {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
 /** In-memory registry of the last scan. meta.json on disk stays authoritative. */
 export class CardRegistry {
   private byId = new Map<string, IndexedCard>();
+  /** One in-flight compile per card, so concurrent requests build it once. */
+  private building = new Map<string, Promise<string>>();
   errors: string[] = [];
 
-  constructor(private db: Database) {}
+  constructor(
+    private db: Database,
+    /** Overrides `PATHS.decks`; tests point this at a throwaway tree. */
+    private decksDir: string = PATHS.decks,
+  ) {}
 
   refresh() {
-    const { cards, errors } = reindex(this.db);
+    const { cards, errors } = reindex(this.db, this.decksDir);
     this.byId = new Map(cards.map((c) => [c.id, c]));
     this.errors = errors;
+    this.building.clear();
     return { count: cards.length, errors };
   }
 
@@ -150,10 +186,98 @@ export class CardRegistry {
     return [...new Set(this.all().map((c) => c.deckId))].sort();
   }
 
-  /** Card HTML is read fresh from disk so hand-edits need no restart. */
-  html(id: string): string {
+  private require(id: string): IndexedCard {
     const card = this.byId.get(id);
     if (!card) throw new Error(`unknown card ${id}`);
-    return readFileSync(join(card.dir, "card.html"), "utf8");
+    return card;
+  }
+
+  /** Card HTML is read fresh from disk so hand-edits need no restart. */
+  html(id: string): string {
+    return readFileSync(join(this.require(id).dir, "card.html"), "utf8");
+  }
+
+  /** A react card's `card.tsx`, read fresh from disk for the same reason. */
+  source(id: string): string {
+    return readFileSync(join(this.require(id).dir, "card.tsx"), "utf8");
+  }
+
+  /**
+   * A react card's compiled bundle.
+   *
+   * `card.js` is a cache, not a source: whenever it is missing or older than
+   * `card.tsx`, the source is rebuilt and the artifact rewritten. That is what
+   * makes hand-editing a card work — save the `.tsx`, reload the card, done —
+   * and what lets a card ship without its build output.
+   *
+   * Compilation failures are recorded on {@link errors} (where scan failures
+   * surface too) and rethrown, so a broken card is visible in `/api/decks`
+   * rather than silently absent.
+   */
+  js(id: string): Promise<string> {
+    const card = this.require(id);
+    if (card.meta.format !== "react") {
+      return Promise.reject(
+        new Error(`card ${id} is not a \`format: "react"\` card`),
+      );
+    }
+
+    const sourcePath = join(card.dir, "card.tsx");
+    const builtPath = join(card.dir, "card.js");
+    const builtAt = mtime(builtPath);
+    const sourceAt = mtime(sourcePath);
+    if (builtAt !== null && sourceAt !== null && builtAt >= sourceAt) {
+      return Promise.resolve(readFileSync(builtPath, "utf8"));
+    }
+
+    let pending = this.building.get(id);
+    if (!pending) {
+      pending = this.rebuild(card, sourcePath, builtPath).finally(() => {
+        this.building.delete(id);
+      });
+      this.building.set(id, pending);
+    }
+    return pending;
+  }
+
+  private async rebuild(
+    card: IndexedCard,
+    sourcePath: string,
+    builtPath: string,
+  ): Promise<string> {
+    try {
+      const compiled = await compileCard(readFileSync(sourcePath, "utf8"));
+      writeFileSync(builtPath, `${compiled.js.replace(/\n$/, "")}\n`, "utf8");
+      this.syncLibs(card, compiled.libs);
+      console.log(`[skillcard] compiled ${card.path}/card.tsx`);
+      return compiled.js;
+    } catch (err) {
+      const problem = `${card.path}: ${(err as Error).message}`;
+      if (!this.errors.includes(problem)) this.errors.push(problem);
+      throw err;
+    }
+  }
+
+  /**
+   * Keep `meta.libs` honest after a rebuild. The compiler is the only thing
+   * that knows which allowlisted libraries a card really imports, and the host
+   * injects vendor chunks from `meta.libs` — so a hand-edit that adds `three`
+   * has to move the metadata with it, or the card boots without the library it
+   * just started importing.
+   */
+  private syncLibs(card: IndexedCard, libs: string[]): void {
+    const current = card.meta.libs ?? [];
+    if (current.join(",") === libs.join(",")) return;
+
+    if (libs.length > 0) card.meta.libs = libs;
+    else delete card.meta.libs;
+    writeFileSync(
+      join(card.dir, "meta.json"),
+      `${JSON.stringify(card.meta, null, 2)}\n`,
+      "utf8",
+    );
+    console.log(
+      `[skillcard] ${card.path}: meta.libs → [${libs.join(", ")}] (from card.tsx)`,
+    );
   }
 }

@@ -1,5 +1,18 @@
-import Anthropic from "@anthropic-ai/sdk";
-import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
+import { createAnthropic, type AnthropicProvider } from "@ai-sdk/anthropic";
+import {
+  APICallError,
+  generateText,
+  jsonSchema,
+  NoObjectGeneratedError,
+  Output,
+  RetryError,
+  type FinishReason,
+  type JSONSchema7,
+  type JSONValue,
+  type LanguageModel,
+  type LanguageModelUsage,
+  type ModelMessage,
+} from "ai";
 import { noopTrace, usageDetails, type TraceSpan } from "./telemetry";
 
 /**
@@ -8,6 +21,11 @@ import { noopTrace, usageDetails, type TraceSpan } from "./telemetry";
  * server, the *server* picks the model, and the server caps `max_tokens`
  * regardless of what a card asks for. This is the single choke point where
  * auth and rate limiting will land later (SPEC §8).
+ *
+ * Model access goes through the Vercel AI SDK (`ai` + `@ai-sdk/anthropic`).
+ * The wire shape is unchanged — the Anthropic provider still sends
+ * `output_config.{effort,format}` and omits `thinking` unless it is explicitly
+ * configured — but the call surface is now provider-agnostic.
  */
 
 /** Server-chosen model. Cards never get to pick. */
@@ -45,14 +63,14 @@ export class LlmError extends Error {
   }
 }
 
-let client: Anthropic | null = null;
+let provider: AnthropicProvider | null = null;
 
 /**
- * Lazily construct the SDK client. Deliberately not created at import time so
+ * Lazily construct the provider. Deliberately not created at import time so
  * the rest of the server still boots (and every other route still works)
  * without an API key configured.
  */
-export function getClient(): Anthropic {
+export function getProvider(): AnthropicProvider {
   const apiKey = process.env.ANTHROPIC_API_KEY?.trim();
   if (!apiKey) {
     throw new LlmError(
@@ -63,14 +81,59 @@ export function getClient(): Anthropic {
         "the llm or grade services cannot run until then.",
     );
   }
-  if (!client) client = new Anthropic({ apiKey });
-  return client;
+  if (!provider) provider = createAnthropic({ apiKey });
+  return provider;
+}
+
+/**
+ * The model handle every call site passes to the AI SDK. Throws the 503
+ * `llm_unavailable` error synchronously when no key is configured, so the
+ * failure lands in the caller's normal error path before any request is built.
+ */
+export function getModel(id: string = modelId()): LanguageModel {
+  return getProvider()(id);
+}
+
+/**
+ * Provider options for the Anthropic model, typed loosely enough to hand to
+ * the AI SDK's `providerOptions` (which wants JSON-shaped values).
+ */
+export type AnthropicCallOptions = {
+  effort?: "low" | "medium" | "high" | "xhigh" | "max";
+  thinking?: { type: "disabled" };
+};
+
+/** `providerOptions` for a call, or `undefined` when no knob is in play. */
+export function anthropicProviderOptions(
+  options: AnthropicCallOptions,
+): { anthropic: Record<string, JSONValue> } | undefined {
+  const anthropic = { ...options } as Record<string, JSONValue>;
+  return Object.keys(anthropic).length > 0 ? { anthropic } : undefined;
+}
+
+/**
+ * A message a card may send. Text-only in v0 — cards have no way to produce
+ * anything else, and keeping the accepted shape narrow keeps the proxy easy to
+ * reason about. This is the public `/api/llm` request shape.
+ */
+export interface LlmMessage {
+  role: "user" | "assistant";
+  content: string;
 }
 
 export interface LlmRequest {
-  messages: MessageParam[];
+  messages: LlmMessage[];
   system?: string;
   maxTokens: number;
+}
+
+/** Widen the narrow card-facing message shape to the AI SDK's prompt type. */
+export function toModelMessages(messages: LlmMessage[]): ModelMessage[] {
+  return messages.map((message) =>
+    message.role === "user"
+      ? { role: "user" as const, content: message.content }
+      : { role: "assistant" as const, content: message.content },
+  );
 }
 
 /**
@@ -89,7 +152,7 @@ export function parseLlmBody(raw: unknown): LlmRequest {
   }
   if (body.messages.length > 100) throw bad("messages: at most 100 entries");
 
-  const messages: MessageParam[] = body.messages.map((entry, i) => {
+  const messages: LlmMessage[] = body.messages.map((entry, i) => {
     if (typeof entry !== "object" || entry === null) {
       throw bad(`messages[${i}] must be an object`);
     }
@@ -116,6 +179,81 @@ export function parseLlmBody(raw: unknown): LlmRequest {
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* Finish reasons                                                      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * What clients and traces see as the stop reason. The AI SDK normalizes finish
+ * reasons across providers (`stop`, `length`, …) but also hands back the raw
+ * provider value; we surface the raw Anthropic string (`end_turn`,
+ * `max_tokens`, …) so wire payloads and log lines read exactly as before.
+ */
+export function stopReasonOf(
+  finishReason: FinishReason | undefined,
+  rawFinishReason?: string,
+): string | null {
+  return rawFinishReason ?? finishReason ?? null;
+}
+
+/**
+ * "The model ran out of output budget." The AI SDK spells this `length`;
+ * Anthropic spells it `max_tokens`. Both are accepted so the classification
+ * survives a provider that stops reporting a raw reason.
+ */
+export function hitTokenCap(
+  finishReason: FinishReason | undefined,
+  rawFinishReason?: string,
+): boolean {
+  return finishReason === "length" || rawFinishReason === "max_tokens";
+}
+
+/**
+ * Usage in the shape cards have always seen on `/api/llm`'s `done` event. The
+ * provider hands its own object back under `raw`; when a future version stops
+ * doing that, the snake_case keys are rebuilt from the normalized counts so the
+ * payload never silently changes shape.
+ */
+export function wireUsage(
+  usage: LanguageModelUsage | undefined,
+): Record<string, unknown> | null {
+  if (!usage) return null;
+  if (usage.raw && typeof usage.raw === "object") return usage.raw;
+
+  const details = usage.inputTokenDetails;
+  const cacheRead = details?.cacheReadTokens ?? 0;
+  const cacheWrite = details?.cacheWriteTokens ?? 0;
+  return {
+    input_tokens: details?.noCacheTokens ?? usage.inputTokens ?? 0,
+    output_tokens: usage.outputTokens ?? 0,
+    cache_read_input_tokens: cacheRead,
+    cache_creation_input_tokens: cacheWrite,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Errors                                                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The AI SDK wraps an exhausted retry budget in a `RetryError`; the useful
+ * error (the 429, the 503, the dropped connection) is the last one it saw.
+ */
+function unwrapRetry(err: unknown): unknown {
+  let current = err;
+  for (let depth = 0; depth < 4 && RetryError.isInstance(current); depth++) {
+    current = current.lastError;
+  }
+  return current;
+}
+
+/** Anthropic error bodies are `{ type: "error", error: { type, message } }`. */
+function anthropicErrorType(err: APICallError): string | undefined {
+  const data = err.data as { error?: { type?: unknown } } | undefined;
+  const type = data?.error?.type;
+  return typeof type === "string" && type.length > 0 ? type : undefined;
+}
+
 /**
  * Normalize anything thrown by the SDK into `{ status, code, message }`.
  * Upstream failures are surfaced with their real status and message — never
@@ -130,22 +268,25 @@ export function describeError(err: unknown): {
   if (err instanceof LlmError) {
     return { status: err.status, code: err.code, message: err.message };
   }
-  // APIConnectionError extends APIError in this SDK — check it first.
-  if (err instanceof Anthropic.APIConnectionError) {
-    return {
-      status: 502,
-      code: "upstream_unreachable",
-      message: `Could not reach the Anthropic API: ${err.message}`,
-    };
-  }
-  if (err instanceof Anthropic.APIError) {
-    const status = err.status ?? 502;
+
+  const root = unwrapRetry(err);
+  if (APICallError.isInstance(root)) {
+    // A connection-level failure never got a status code back.
+    if (root.statusCode === undefined) {
+      return {
+        status: 502,
+        code: "upstream_unreachable",
+        message: `Could not reach the Anthropic API: ${root.message}`,
+      };
+    }
+    const status = root.statusCode;
     return {
       status: status >= 400 && status < 600 ? status : 502,
-      code: err.type ?? "anthropic_error",
-      message: `Anthropic API error (${status}): ${err.message}`,
+      code: anthropicErrorType(root) ?? "anthropic_error",
+      message: `Anthropic API error (${status}): ${root.message}`,
     };
   }
+
   return {
     status: 500,
     code: "internal_error",
@@ -191,6 +332,16 @@ const GRADE_SCHEMA = {
   additionalProperties: false,
 } as const;
 
+/**
+ * The schemas in this app are hand-written JSON Schema, not Zod, so they go
+ * through the AI SDK's raw-schema wrapper. `jsonSchema()` adds no validation of
+ * its own — the constrained decode is what guarantees the shape, and the
+ * caller still checks the parsed value.
+ */
+const GRADE_OUTPUT = Output.object({
+  schema: jsonSchema<GradeResult>(GRADE_SCHEMA as unknown as JSONSchema7),
+});
+
 function gradingSystemPrompt(rubric: string, enrich: boolean, title?: string): string {
   return [
     "You are the grader for a spaced-repetition learning app. You are given a",
@@ -231,7 +382,7 @@ export async function gradeAnswer(opts: {
   title?: string;
   trace?: TraceSpan;
 }): Promise<GradeResult> {
-  const anthropic = getClient();
+  const model = getModel();
   const system = gradingSystemPrompt(opts.rubric, opts.enrich, opts.title);
   const generation = (opts.trace ?? noopTrace).generation("grade-answer", {
     model: modelId(),
@@ -240,13 +391,22 @@ export async function gradeAnswer(opts: {
     metadata: { enrich: opts.enrich, title: opts.title },
   });
 
-  let response: Anthropic.Message;
+  const unparseable = (stopReason: string | null) =>
+    new LlmError(
+      502,
+      "grade_unparseable",
+      `The grader did not return usable JSON (stop reason: ${stopReason}).`,
+    );
+
+  let text: string;
+  let stopReason: string | null;
+  let usage: LanguageModelUsage | undefined;
   try {
-    response = await anthropic.messages.create({
-      model: modelId(),
-      max_tokens: capMaxTokens(DEFAULT_MAX_TOKENS),
-      system,
-      output_config: { format: { type: "json_schema", schema: GRADE_SCHEMA } },
+    const response = await generateText({
+      model,
+      maxOutputTokens: capMaxTokens(DEFAULT_MAX_TOKENS),
+      instructions: system,
+      output: GRADE_OUTPUT,
       messages: [
         {
           role: "user",
@@ -254,32 +414,38 @@ export async function gradeAnswer(opts: {
         },
       ],
     });
+    text = response.text;
+    stopReason = stopReasonOf(response.finishReason, response.rawFinishReason);
+    usage = response.usage;
   } catch (err) {
+    // The AI SDK parses the constrained output for us and raises this when the
+    // text is not JSON. It carries what the model did produce, so the trace is
+    // still complete and the failure keeps its own error code.
+    if (NoObjectGeneratedError.isInstance(err)) {
+      const reason = stopReasonOf(err.finishReason);
+      generation.end({
+        output: err.text ?? "",
+        usageDetails: usageDetails(err.usage),
+        metadata: { stopReason: reason },
+      });
+      throw unparseable(reason);
+    }
     generation.fail(err);
     generation.end();
     throw err;
   }
 
-  const text = response.content
-    .filter((block): block is Anthropic.TextBlock => block.type === "text")
-    .map((block) => block.text)
-    .join("");
-
   generation.end({
     output: text,
-    usageDetails: usageDetails(response.usage),
-    metadata: { stopReason: response.stop_reason },
+    usageDetails: usageDetails(usage),
+    metadata: { stopReason },
   });
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    throw new LlmError(
-      502,
-      "grade_unparseable",
-      `The grader did not return usable JSON (stop reason: ${response.stop_reason}).`,
-    );
+    throw unparseable(stopReason);
   }
 
   const result = parsed as Partial<GradeResult>;
