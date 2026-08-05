@@ -5,3 +5,7 @@ data/
 .DS_Store
 .env
 .env.local
+
+# Decks are local user data; only the demo seed deck is committed.
+decks/*
+!decks/demo/
