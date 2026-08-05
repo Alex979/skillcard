@@ -14,11 +14,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  existsSync,
   mkdtempSync,
   readFileSync,
   rmSync,
-  statSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -236,7 +235,9 @@ describe("generation pipeline, end to end", () => {
     const dir = join(decksDir, "pipeline", "cards", "binary-search-cost");
     expect(saved.cardId).toBe(meta.id);
     expect(readFileSync(join(dir, "card.tsx"), "utf8")).toBe(`${source}\n`);
-    expect(readFileSync(join(dir, "card.js"), "utf8")).toContain("__SC_CARD");
+    // Saving writes the source, never the bundle: the registry compiles into an
+    // in-memory cache, so an on-disk card.js would be read by nothing.
+    expect(existsSync(join(dir, "card.js"))).toBe(false);
 
     const onDisk = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8"));
     expect(() => validateMeta(onDisk, "pipeline")).not.toThrow();
@@ -259,7 +260,6 @@ describe("generation pipeline, end to end", () => {
     const item = (await res.json()) as QueueItem;
     expect(item.id).toBe(meta.id);
     expect(item.deckId).toBe("pipeline");
-    expect(item.format).toBe("react");
     expect(item.html).toBeUndefined();
     expect(item.js).toContain("__SC_CARD");
     expect(item.meta.format).toBe("react");
@@ -269,7 +269,6 @@ describe("generation pipeline, end to end", () => {
       await api.request("/queue?deck=pipeline&mode=practice")
     ).json()) as { count: number; items: QueueItem[] };
     expect(queue.count).toBe(1);
-    expect(queue.items[0]!.format).toBe("react");
     expect(queue.items[0]!.js).toBe(item.js);
 
     db.close();
@@ -283,60 +282,173 @@ describe("generation pipeline, end to end", () => {
     expect(card).toBeDefined();
 
     const dir = card!.dir;
-    const before = readFileSync(join(dir, "card.js"), "utf8");
+    // The bundle is compiled from source in memory — there is no artifact on
+    // disk to read, and a read must not create one.
+    rmSync(join(dir, "card.js"), { force: true });
+    const metaBefore = readFileSync(join(dir, "meta.json"), "utf8");
+    const before = await registry.js(card!.id);
+    expect(before).toContain("__SC_CARD");
+    expect(existsSync(join(dir, "card.js"))).toBe(false);
+
+    // Reading again is served from the in-memory cache: same text, same object.
     expect(await registry.js(card!.id)).toBe(before);
 
-    // Edit the source and make sure it is newer than the artifact.
+    // A hand-edit is picked up by content, with no mtime involved — so it works
+    // even when source and bundle land in the same filesystem tick.
     const edited = CARD_TSX.replace(
       "What does binary search cost?",
       "What does bisection cost?",
     );
     writeFileSync(join(dir, "card.tsx"), edited, "utf8");
-    // Age the artifact rather than post-dating the source: "card.js is older
-    // than card.tsx" is exactly the state an editor leaves behind, and the
-    // filesystem's second-granularity would otherwise make this a coin flip.
-    const earlier = new Date(Date.now() - 5000);
-    utimesSync(join(dir, "card.js"), earlier, earlier);
 
     const rebuilt = await registry.js(card!.id);
     expect(rebuilt).toContain("bisection");
     expect(rebuilt).not.toBe(before);
-    // …and the artifact on disk was refreshed, not just the reply.
-    expect(readFileSync(join(dir, "card.js"), "utf8")).toContain("bisection");
-    expect(statSync(join(dir, "card.js")).mtimeMs).toBeGreaterThanOrEqual(
-      statSync(join(dir, "card.tsx")).mtimeMs,
-    );
-    // The rebuilt artifact is now the cache: reading again does not rebuild.
-    expect(await registry.js(card!.id)).toBe(`${rebuilt.replace(/\n$/, "")}\n`);
+    expect(await registry.js(card!.id)).toBe(rebuilt);
+
+    // Serving a card never writes to the deck tree: `decks/` may be a
+    // read-only mount, and browsing must not dirty tracked files.
+    expect(existsSync(join(dir, "card.js"))).toBe(false);
+    expect(readFileSync(join(dir, "meta.json"), "utf8")).toBe(metaBefore);
 
     db.close();
   });
 
-  test("a card.tsx that stops compiling is reported, not served", async () => {
+  test("libs are served from the compiler, not from meta.json on disk", async () => {
+    const db = openDb(":memory:");
+    const registry = new CardRegistry(db, decksDir);
+    registry.refresh();
+    const [card] = registry.all();
+    const api = createApi(db, registry);
+
+    // meta.json says nothing about `three`; the source starts importing it.
+    expect(JSON.parse(readFileSync(join(card!.dir, "meta.json"), "utf8")).libs)
+      .toBeUndefined();
+    writeFileSync(
+      join(card!.dir, "card.tsx"),
+      `import * as THREE from "three";\n${CARD_TSX}`.replace(
+        "const CHOICES",
+        "export const scene = typeof THREE.Scene;\nconst CHOICES",
+      ),
+      "utf8",
+    );
+
+    const item = (await (
+      await api.request(`/cards/${card!.id}`)
+    ).json()) as QueueItem;
+    expect(item.meta.libs).toEqual(["three"]);
+    // …and the fact was not written back into the deck tree.
+    expect(JSON.parse(readFileSync(join(card!.dir, "meta.json"), "utf8")).libs)
+      .toBeUndefined();
+
+    // Dropping the import drops the lib again, with no reindex in between.
+    writeFileSync(join(card!.dir, "card.tsx"), CARD_TSX, "utf8");
+    const plain = (await (
+      await api.request(`/cards/${card!.id}`)
+    ).json()) as QueueItem;
+    expect(plain.meta.libs).toBeUndefined();
+
+    db.close();
+  });
+
+  test("a card.tsx that stops compiling is reported, then cleared when fixed", async () => {
     const db = openDb(":memory:");
     const registry = new CardRegistry(db, decksDir);
     registry.refresh();
     const [card] = registry.all();
 
     writeFileSync(join(card!.dir, "card.tsx"), 'import x from "lodash";\n', "utf8");
-    const earlier = new Date(Date.now() - 5000);
-    utimesSync(join(card!.dir, "card.js"), earlier, earlier);
 
     expect(registry.js(card!.id)).rejects.toThrow(/lodash/);
     await registry.js(card!.id).catch(() => {});
     expect(registry.errors.join("\n")).toContain("lodash");
+    // One entry per card, however many times it is read while broken.
+    await registry.js(card!.id).catch(() => {});
+    expect(registry.errors).toHaveLength(1);
 
     const api = createApi(db, registry);
     const res = await api.request(`/cards/${card!.id}`);
     expect(res.status).toBe(500);
     expect((await res.json()).error).toBe("card_build_failed");
 
-    // The queue survives it: the card is listed, just without a body.
+    // The queue survives it: the card is listed without a body, but never
+    // without a reason — a bodyless item with no `error` is a blank frame the
+    // learner cannot get past.
     const queue = (await (
       await api.request("/queue?deck=pipeline&mode=practice")
     ).json()) as { items: QueueItem[] };
     expect(queue.items).toHaveLength(1);
     expect(queue.items[0]!.js).toBeUndefined();
+    expect(queue.items[0]!.error).toContain("lodash");
+
+    // Fixing the card clears the diagnostic — no reindex required.
+    writeFileSync(join(card!.dir, "card.tsx"), CARD_TSX, "utf8");
+    expect(await registry.js(card!.id)).toContain("__SC_CARD");
+    expect(registry.errors).toEqual([]);
+
+    db.close();
+  });
+
+  test("registerCard indexes one card without rescanning or disturbing others", async () => {
+    const db = openDb(":memory:");
+    const registry = new CardRegistry(db, decksDir);
+    registry.refresh();
+    const [existing] = registry.all();
+    // Warm a bundle: registering a *different* card must not invalidate it.
+    const warm = await registry.js(existing!.id);
+
+    const second: CardMeta = {
+      ...metaFromBrief(BRIEF, GENERATOR),
+      id: "second-card",
+      title: "Second card",
+    };
+    const saved = saveCard({
+      deckId: "pipeline",
+      meta: second,
+      source: CARD_TSX,
+      js: warm,
+      decksDir,
+    });
+    // Written, but not yet known — nothing rescans on its own.
+    expect(registry.get("second-card")).toBeUndefined();
+
+    // `SavedCard.path` is accepted as-is, even with a decksDir override.
+    const card = registry.registerCard(saved.deckId, saved.path);
+    expect(card.id).toBe("second-card");
+    expect(registry.get("second-card")).toBe(card);
+    expect(registry.all()).toHaveLength(2);
+    expect(registry.errors).toEqual([]);
+    // The row is in the index, so scheduling can see it.
+    expect(
+      db.query("SELECT deck_id FROM cards WHERE id = ?").get("second-card"),
+    ).toEqual({ deck_id: "pipeline" });
+
+    const api = createApi(db, registry);
+    const res = await api.request("/cards/second-card");
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as QueueItem).js).toContain("__SC_CARD");
+
+    // The first card's cached bundle is untouched — same instance, no rebuild.
+    expect(await registry.js(existing!.id)).toBe(warm);
+
+    rmSync(join(decksDir, "pipeline", "cards", "second-card"), {
+      recursive: true,
+      force: true,
+    });
+    db.close();
+  });
+
+  test("concurrent reads of one card compile it exactly once", async () => {
+    const db = openDb(":memory:");
+    const registry = new CardRegistry(db, decksDir);
+    registry.refresh();
+    const [card] = registry.all();
+
+    const bundles = await Promise.all(
+      Array.from({ length: 8 }, () => registry.js(card!.id)),
+    );
+    // One shared promise means one shared string instance.
+    for (const js of bundles) expect(js).toBe(bundles[0]!);
 
     db.close();
   });

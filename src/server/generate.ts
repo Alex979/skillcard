@@ -363,6 +363,9 @@ async function collectStream(
       rawFinishReason = part.rawFinishReason;
       // `totalUsage` is the sum of every step's usage (the SDK adds the cache
       // counts too), so the generation observation measures the whole loop.
+      // Last-wins on purpose: this call can take several steps, and the final
+      // step's own `usage` — set just above — would under-report the tool loop
+      // by every turn that came before it.
       usage = part.totalUsage;
     }
   }
@@ -664,48 +667,159 @@ function repairSection(previousSource?: string, complaint?: string): string {
   ].join("\n");
 }
 
-/** What a `card.tsx` may legitimately begin with, once prose is stripped. */
+/**
+ * What a `card.tsx` may legitimately begin with, once prose is stripped.
+ * Deliberately wide: every top-level form TypeScript allows as a first
+ * statement is here (decorators, `declare`, `enum`, `namespace`, `abstract
+ * class`, a leading arrow const), because a form missing from this list is a
+ * form {@link extractCardSource} would otherwise fail to recognise.
+ */
 const MODULE_START =
-  /^\s*(?:\/\/|\/\*|import\s|export\s|"use |'use |type\s|interface\s|const\s|let\s|var\s|function\s|class\s|async\s+function\s)/;
+  /^\s*(?:\/\/|\/\*|@[A-Za-z_$]|"use |'use |import[\s({]|export[\s{*]|type\s|interface\s|enum\s|namespace\s|declare\s|abstract\s+class\s|const\s|let\s|var\s|function[\s*]|async\s+function\s|class\s)/;
+
+/** A line that opens a fenced block: ``` / ~~~, up to three spaces of indent. */
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})[ \t]*([^`\r\n]*)$/;
+
+/** A line that is nothing but a fence marker (an opener or a closer). */
+const FENCE_LINE = /^ {0,3}(?:`{3,}|~{3,})[ \t]*[A-Za-z0-9+#.-]*[ \t]*$/;
+
+/** A prose line this is not: dropping it would drop code. */
+const CODE_ISH = /[;{}]\s*$|=>|<\/[A-Za-z]/;
+
+interface FencedBlock {
+  body: string;
+  /** Whether a matching closing fence was actually found. */
+  closed: boolean;
+}
+
+/**
+ * Split a reply into fenced blocks, CommonMark-style: a block is closed by a
+ * line at line start containing **only** a run of the opening character at
+ * least as long as the opening run.
+ *
+ * The discipline is the whole point. A naive `/```[\s\S]*?```/` closes on the
+ * first three backticks *anywhere* — including inside the card's own string
+ * literals — and hands back a module truncated mid-file that still starts with
+ * `import`, so it passes every "does this look like a module" filter and only
+ * fails at compile time, burning the single repair round on a card the model
+ * wrote correctly.
+ */
+function parseFences(text: string): FencedBlock[] {
+  const lines = text.split(/\r?\n/);
+  const blocks: FencedBlock[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const open = FENCE_OPEN.exec(lines[i]!);
+    if (!open) continue;
+
+    const marker = open[1]!;
+    const closer = new RegExp(`^ {0,3}[${marker[0]!}]{${marker.length},}[ \t]*$`);
+    const body: string[] = [];
+    let closed = false;
+
+    for (i++; i < lines.length; i++) {
+      if (closer.test(lines[i]!)) {
+        closed = true;
+        break;
+      }
+      body.push(lines[i]!);
+    }
+    blocks.push({ body: body.join("\n"), closed });
+  }
+
+  return blocks;
+}
+
+/**
+ * The fenced path: pick the block that is the card.
+ *
+ * Ranking, in order: a block whose body *begins* like a module beats one that
+ * merely contains module-ish text; among those, one with a default export beats
+ * one without (an illustrative snippet rarely exports a component); among
+ * those, a properly closed block beats an unterminated one; and the **last**
+ * qualifying block wins, because a model that shows a sketch before the answer
+ * puts the answer last. Length is never a tie-break — a longer alternative
+ * snippet after the real card used to win on length alone and got compiled,
+ * checked and saved in its place.
+ */
+function fromFences(text: string, depth = 0): string | null {
+  const blocks = parseFences(text);
+  if (blocks.length === 0) return null;
+
+  const candidates = blocks.filter((b) => MODULE_START.test(b.body));
+  if (candidates.length > 0) {
+    const exporting = candidates.filter((b) => DEFAULT_EXPORT.test(b.body));
+    const pool = exporting.length > 0 ? exporting : candidates;
+    const closed = pool.filter((b) => b.closed);
+    return (closed.length > 0 ? closed : pool).at(-1)!.body.trim();
+  }
+
+  // ````…``` — a four-backtick fence wrapping the real one, which is what a
+  // model reaches for when the card itself contains a fence. One level in.
+  if (depth < 2) {
+    for (const block of [...blocks].reverse()) {
+      const inner = fromFences(block.body, depth + 1);
+      if (inner) return inner;
+    }
+  }
+  return null;
+}
+
+/** Drop a stray fence marker left at either end of an otherwise bare reply. */
+function stripStrayFences(text: string): string {
+  const lines = text.split(/\r?\n/);
+  while (lines.length > 0 && FENCE_LINE.test(lines[0]!)) lines.shift();
+  while (lines.length > 0 && FENCE_LINE.test(lines.at(-1)!)) lines.pop();
+  return lines.join("\n").trim();
+}
+
+/**
+ * The unfenced path: a bare module, possibly behind a prose preamble.
+ *
+ * Cutting to the first module-ish line is only safe when everything dropped is
+ * demonstrably prose. If the preamble contains anything that reads as code, the
+ * cut would silently truncate the module — so this raises instead. A reply with
+ * no module in it at all is not an error here; it comes back as `""` and the
+ * caller reports it with the stop reason attached.
+ */
+function fromProse(text: string): string {
+  const body = stripStrayFences(text);
+  if (!body) return "";
+  if (MODULE_START.test(body)) return body;
+
+  const lines = body.split(/\r?\n/);
+  const start = lines.findIndex((line) => MODULE_START.test(line));
+  if (start < 0) return "";
+
+  const dropped = lines.slice(0, start);
+  if (dropped.some((line) => CODE_ISH.test(line))) {
+    throw new LlmError(
+      502,
+      "card_unextractable",
+      "The generator's reply could not be resolved into a single card.tsx " +
+        "module: the module is preceded by text that is itself code, so any " +
+        "cut would truncate the card. Try again.",
+    );
+  }
+  return lines.slice(start).join("\n").trim();
+}
 
 /**
  * Pull the `card.tsx` module out of a model reply.
  *
  * Models fence code even when told not to, and sometimes narrate before it. A
- * TSX module has no `</html>` to anchor on, so the rules are: prefer the
- * contents of a fenced block that looks like a module, otherwise drop any prose
- * preamble by cutting to the first line that could start one (an `import`, a
- * comment, or a top-level declaration). Anything that leaves nothing behind
- * returns `""`, which the caller reports as an empty card.
+ * TSX module has no `</html>` to anchor on, so extraction is a heuristic — and
+ * the one rule it obeys is that a wrong answer must be *loud*: it returns the
+ * module, returns `""` when the reply contains no module at all, or throws an
+ * `LlmError` when it can see a module but cannot honestly say where it ends.
+ * What it never does is return a plausible-looking fragment of one.
+ *
+ * @throws {LlmError} `card_unextractable` when the reply is unresolvable.
  */
 export function extractCardSource(raw: string): string {
-  let text = raw.replace(/^﻿/, "").trim();
-
-  // ```tsx … ``` / ```jsx / ```typescript / ```js / bare ``` — take the longest
-  // fenced block that reads like a module, so a fenced snippet quoted inside
-  // commentary cannot beat the real answer.
-  const fences = [...text.matchAll(/```[a-zA-Z]*\s*\r?\n([\s\S]*?)```/g)]
-    .map((m) => (m[1] ?? "").trim())
-    .filter((body) => MODULE_START.test(body) || /export\s+default/.test(body));
-  if (fences.length > 0) {
-    text = fences.reduce((a, b) => (b.length > a.length ? b : a));
-  } else if (text.startsWith("```")) {
-    // An unterminated fence (the reply was cut off, or the model forgot to
-    // close it): drop the opening line and keep the rest.
-    text = text.replace(/^```[a-zA-Z]*[ \t]*\r?\n?/, "").trim();
-  }
-
-  if (!MODULE_START.test(text)) {
-    const lines = text.split(/\r?\n/);
-    const start = lines.findIndex((line) => MODULE_START.test(line));
-    if (start > 0) text = lines.slice(start).join("\n");
-  }
-
-  // A trailing "That's it!" after the module is rare but harmless to leave; a
-  // trailing fence is not.
-  text = text.replace(/\r?\n```[a-zA-Z]*\s*$/, "");
-
-  return text.trim();
+  const text = raw.replace(/^﻿/, "").trim();
+  if (!text) return "";
+  return fromFences(text) ?? fromProse(text);
 }
 
 /* ------------------------------------------------------------------ */
@@ -849,7 +963,19 @@ export async function implementCard(opts: {
   }
 
   const stopReason = stopReasonOf(response.finishReason, response.rawFinishReason);
-  const source = extractCardSource(response.text);
+
+  // Extraction reports an unresolvable reply by throwing; the observation is
+  // closed either way, so a failed extraction is still visible in the trace
+  // with the text that caused it.
+  let source = "";
+  let unextractable: LlmError | null = null;
+  try {
+    source = extractCardSource(response.text);
+  } catch (err) {
+    if (!(err instanceof LlmError)) throw err;
+    unextractable = err;
+  }
+
   generation.end({
     output: source || response.text,
     usageDetails: usageDetails(response.usage),
@@ -858,7 +984,9 @@ export async function implementCard(opts: {
       sourceChars: source.length,
       steps: response.steps,
       toolCalls: response.toolCalls,
+      ...(unextractable ? { extractionError: unextractable.message } : {}),
     },
+    ...(unextractable ? { level: "WARNING" as const } : {}),
   });
   if (hitTokenCap(response.finishReason, response.rawFinishReason)) {
     throw new LlmError(
@@ -869,6 +997,7 @@ export async function implementCard(opts: {
         `lower SKILLCARD_GENERATE_EFFORT, or raise SKILLCARD_GENERATE_MAX_TOKENS.`,
     );
   }
+  if (unextractable) throw unextractable;
   if (!source && response.finishReason === "tool-calls") {
     throw new LlmError(
       502,
@@ -1031,39 +1160,253 @@ export function checkMeta(meta: unknown): string[] {
 const DEFAULT_EXPORT = /(?:^|[\n;])\s*export\s+default\s|export\s*\{[^}]*\bas\s+default\b/;
 
 /**
- * A call to `complete(…)` — destructured off `useCard()` or reached through it.
- * Case-sensitive and word-bounded on purpose: `onComplete(` is a prop, not the
- * end of the session.
+ * The identifier `complete`, used as a value — a call `complete(…)`, a
+ * reference `onGrade={complete}`, a rename `const { complete: finish } = …`, or
+ * a method call `card.complete(…)`.
+ *
+ * Word-bounded on both sides so `onComplete`, `isComplete` and `completed` are
+ * not it, and run against source with comments and string bodies removed so a
+ * `complete(` that only ever appears in a comment or in a code sample the card
+ * *displays* is not it either. Both halves matter: the loose version passed
+ * cards that could never end the session, and the call-only version failed
+ * correct cards that pass `complete` by reference.
  */
-const COMPLETE_CALL = /\bcomplete\s*\(/;
+const COMPLETE_REFERENCE = /(?<![\w$])complete(?![\w$])/;
+
+/** `src`/`href`-shaped attributes and properties a card might point somewhere. */
+const URL_ATTRIBUTE =
+  /\b(?:src|srcSet|href|xlinkHref|poster|action|formAction|data|codeBase)\s*=\s*(?:"([^"]*)"|'([^']*)'|\{\s*(?:"([^"]*)"|'([^']*)'|`([^`$]*)`)\s*\})/g;
+
+/** An absolute or protocol-relative URL: `https://host/…`, `//host/…`. */
+const OFF_ORIGIN_URL = /(?:\bhttps?:)?\/\/[A-Za-z0-9._~%-]+\.[A-Za-z]{2,}[^\s"'`)\]}<>]*/g;
+
+/** XML/SVG namespace URIs. Never fetched, and every inline `<svg>` carries one. */
+const INERT_URL = /^(?:https?:)?\/\/(?:[A-Za-z0-9-]+\.)*w3\.org\//i;
+
+/** Browser APIs that put a request on the wire. */
+const NETWORK_APIS: Array<[RegExp, string]> = [
+  [/\bfetch\s*\(/, "fetch()"],
+  [/\bnew\s+XMLHttpRequest\b/, "XMLHttpRequest"],
+  [/\bnew\s+WebSocket\b/, "WebSocket"],
+  [/\bnew\s+EventSource\b/, "EventSource"],
+  [/\bnavigator\s*\.\s*sendBeacon\s*\(/, "navigator.sendBeacon()"],
+];
+
+/**
+ * A TSX module, split two ways in one pass:
+ *
+ *  - `text` — comments removed, string and template bodies intact. What the URL
+ *    checks read: a URL in a string literal is exactly what they are looking
+ *    for, and a URL in a comment is inert.
+ *  - `code` — comments removed *and* literal bodies blanked. What the identifier
+ *    checks read, so `complete(` inside a comment or inside learner code the
+ *    card feeds to `<CodeRunner>` is not mistaken for the card's own call.
+ *
+ * `balanced` reports whether every literal opened was closed. JSX text is not
+ * JavaScript — `<p>Don't</p>` carries an apostrophe that is not a quote — so a
+ * leading-punctuation guard keeps prose apostrophes out of string state, and
+ * when the scan ends mid-literal anyway the caller falls back to `text` rather
+ * than trusting a `code` with half the module blanked out of it.
+ */
+function scanSource(source: string): { code: string; text: string; balanced: boolean } {
+  const codeOut: string[] = [];
+  const textOut: string[] = [];
+  const stack: Array<"single" | "double" | "template" | "expr"> = [];
+  let comment: "line" | "block" | null = null;
+
+  /** The last thing emitted as code: one punctuator, or a whole identifier. */
+  const precedingToken = (): string => {
+    let j = codeOut.length - 1;
+    while (j >= 0 && /\s/.test(codeOut[j]!)) j--;
+    if (j < 0) return "";
+    if (!/[\w$]/.test(codeOut[j]!)) return codeOut[j]!;
+    let word = "";
+    for (; j >= 0 && /[\w$]/.test(codeOut[j]!); j--) word = codeOut[j]! + word;
+    return word;
+  };
+
+  /** A quote opens a string only where a value can legally start. */
+  const opensLiteral = () => {
+    const token = precedingToken();
+    return (
+      token === "" ||
+      /^[([{,;:=+\-*/%?&|!<>~^]$/.test(token) ||
+      /^(?:return|typeof|case|in|of|do|else|yield|await|new|delete|void|instanceof|throw)$/.test(
+        token,
+      )
+    );
+  };
+
+  const emit = (ch: string, literal: boolean) => {
+    textOut.push(ch);
+    codeOut.push(literal && ch !== "\n" ? " " : ch);
+  };
+  const skip = (ch: string) => {
+    // Comments vanish, but their newlines stay so line-anchored patterns and
+    // the offsets a human reads out of a complaint still line up.
+    if (ch === "\n") {
+      textOut.push("\n");
+      codeOut.push("\n");
+    }
+  };
+
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i]!;
+    const next = source[i + 1];
+    const state = stack.at(-1);
+    const inLiteral = state === "single" || state === "double" || state === "template";
+
+    if (comment) {
+      if (comment === "line" && ch === "\n") comment = null;
+      else if (comment === "block" && ch === "*" && next === "/") {
+        comment = null;
+        i++;
+        continue;
+      }
+      skip(ch);
+      continue;
+    }
+
+    if (!inLiteral && ch === "/" && (next === "/" || next === "*")) {
+      comment = next === "/" ? "line" : "block";
+      i++;
+      continue;
+    }
+
+    if (inLiteral && ch === "\\") {
+      emit(ch, true);
+      if (next !== undefined) emit(next, true);
+      i++;
+      continue;
+    }
+
+    if (
+      (state === "single" && ch === "'") ||
+      (state === "double" && ch === '"') ||
+      (state === "template" && ch === "`")
+    ) {
+      stack.pop();
+      emit(ch, false);
+      continue;
+    }
+    if (state === "template") {
+      if (ch === "$" && next === "{") {
+        stack.push("expr");
+        emit("$", false);
+        emit("{", false);
+        i++;
+        continue;
+      }
+      emit(ch, true);
+      continue;
+    }
+    if (inLiteral) {
+      emit(ch, true);
+      continue;
+    }
+
+    if (state === "expr" && ch === "}") {
+      stack.pop();
+      emit(ch, false);
+      continue;
+    }
+    if (state === "expr" && ch === "{") {
+      stack.push("expr");
+      emit(ch, false);
+      continue;
+    }
+
+    if (ch === "`") stack.push("template");
+    else if ((ch === "'" || ch === '"') && opensLiteral()) {
+      stack.push(ch === "'" ? "single" : "double");
+    }
+    emit(ch, false);
+  }
+
+  return { code: codeOut.join(""), text: textOut.join(""), balanced: stack.length === 0 };
+}
+
+/**
+ * Self-containment, for a react card. The HTML path has always rejected
+ * off-origin references; the react path checked nothing, and the compiler
+ * cannot help — it only ever sees bare import specifiers, so a `fetch("https://…")`
+ * or an `<img src="https://…">` is invisible to it. The iframe is
+ * `sandbox="allow-scripts"` without `allow-same-origin`, which makes the card's
+ * origin opaque but does **not** block the network: a generated card really can
+ * load a remote asset, or post a learner's answers off-box.
+ *
+ * The wording is lifted verbatim from {@link checkHtml} so the repair complaint
+ * a model gets reads identically whichever format it wrote.
+ */
+function checkSelfContained(text: string, code: string): string[] {
+  const problems = new Set<string>();
+
+  for (const m of text.matchAll(URL_ATTRIBUTE)) {
+    const value = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? "").trim();
+    if (value.length === 0 || INLINE_URL.test(value) || INERT_URL.test(value)) continue;
+    problems.add(`external reference "${value.slice(0, 80)}" — cards must be self-contained`);
+  }
+
+  for (const m of text.matchAll(OFF_ORIGIN_URL)) {
+    const value = m[0];
+    if (INERT_URL.test(value)) continue;
+    problems.add(`external reference "${value.slice(0, 80)}" — cards must be self-contained`);
+  }
+
+  if (/@import\b/i.test(text)) {
+    problems.add("@import is not available in the sandbox — inline the CSS");
+  }
+  if (/\burl\(\s*['"]?(?:https?:)?\/\//i.test(text)) {
+    problems.add("a CSS url() points off-origin — embed the asset as a data: URI");
+  }
+  if (/\bimport\s*\(?\s*['"](?:https?:)?\/\//i.test(text)) {
+    problems.add("a module import points off-origin — inline the code");
+  }
+  for (const [pattern, name] of NETWORK_APIS) {
+    if (pattern.test(code)) {
+      problems.add(`${name} reaches the network — cards must be self-contained`);
+    }
+  }
+
+  // A card that is off-origin everywhere produces one complaint per URL; five
+  // is enough for the model to see the rule without drowning the repair prompt.
+  return [...problems].slice(0, 5);
+}
 
 /**
  * Everything about a `card.tsx` that can be decided from the source text alone.
  * The other half of the react checks is "it compiles", which only
  * {@link buildAndCheckCard} can answer.
  *
- * These are deliberately the same two questions the HTML checks asked — does
- * the host get a card, and can the session ever end — rewritten for a format
- * where the runtime owns the lifecycle. The card no longer sends `card:ready`
- * (the runtime does, after mounting the default export), so the export *is* the
- * readiness check.
+ * These are the same questions the HTML checks asked — does the host get a
+ * card, can the session ever end, and is the card self-contained — rewritten
+ * for a format where the runtime owns the lifecycle. The card no longer sends
+ * `card:ready` (the runtime does, after mounting the default export), so the
+ * export *is* the readiness check.
  */
 export function checkReactSource(source: string): string[] {
   const problems: string[] = [];
+  const scan = scanSource(source);
+  // A scan that ended inside a literal mis-parsed something; fall back to the
+  // comment-stripped text, which over-matches. Over-matching costs nothing here
+  // (a card that merely mentions `complete` passes); under-matching would fail
+  // a correct card and burn the one repair round it gets.
+  const code = scan.balanced ? scan.code : scan.text;
 
-  if (!DEFAULT_EXPORT.test(source)) {
+  if (!DEFAULT_EXPORT.test(code)) {
     problems.push(
       "card.tsx has no default export, so the runtime has no component to " +
         "mount — end the module with `export default function Card() { … }`",
     );
   }
-  if (!COMPLETE_CALL.test(source)) {
+  if (!COMPLETE_REFERENCE.test(code)) {
     problems.push(
       "the card never calls complete(), so the session can never end — take " +
         "`complete` from useCard() and call it (with a grade for srs cards) " +
         "when the learner is done",
     );
   }
+  problems.push(...checkSelfContained(scan.text, code));
 
   return problems;
 }
@@ -1092,7 +1435,7 @@ export async function buildAndCheckCard(
   meta: CardMeta,
   source: string,
 ): Promise<CheckedCard> {
-  const problems = [...checkMeta(meta), ...checkReactSource(source)];
+  const problems = checkReactCard(meta, source);
   let compiled: CompiledCard | null = null;
 
   try {
@@ -1108,10 +1451,27 @@ export async function buildAndCheckCard(
   return { problems, compiled };
 }
 
-/** Format-aware static checks. `meta.format` decides which body is being checked. */
+/**
+ * The static half of the react checks. The **single** place meta and source
+ * checks are composed for a react card: {@link checkCard} and
+ * {@link buildAndCheckCard} both come through here, so a check added to it
+ * cannot end up on a branch nothing reaches.
+ */
+export function checkReactCard(meta: CardMeta, source: string): string[] {
+  return [...checkMeta(meta), ...checkReactSource(source)];
+}
+
+/**
+ * Format-aware static checks. `meta.format` decides which body is being
+ * checked.
+ *
+ * Nothing in the generation path produces an html card any more — this is the
+ * entry point for validating a hand-authored legacy `card.html`, which is why
+ * the html branch stays.
+ */
 export function checkCard(meta: CardMeta, body: string): string[] {
   return meta.format === "react"
-    ? [...checkMeta(meta), ...checkReactSource(body)]
+    ? checkReactCard(meta, body)
     : [...checkMeta(meta), ...checkHtml(body)];
 }
 
@@ -1133,14 +1493,18 @@ function withNewline(text: string): string {
 
 /**
  * Write the card package, creating the deck if it is new:
+ * `card.tsx` + `meta.json`.
  *
- *  - `format: "react"` → `card.tsx` + `card.js` + `meta.json`
- *  - `format: "html"`  → `card.html` + `meta.json`
+ * The compiled bundle is **not** written. `card.tsx` is the source of truth and
+ * the registry compiles it on demand into an in-memory, content-hashed cache,
+ * so an on-disk `card.js` would be an artifact nothing ever reads — one more
+ * file to keep in sync with the source and one more way for a stale bundle to
+ * be served. `js` is still required here: it is the caller's proof that the
+ * source it is asking to save actually compiled.
  *
- * `card.tsx` is the source of truth and `card.js` is a build artifact, but both
- * are written: the artifact is what the host injects, and shipping it means a
- * fresh clone renders every card without a build step. The registry recompiles
- * whenever `card.tsx` is newer, so hand-editing the source is enough.
+ * React only. Legacy `format: "html"` cards are still *served* from disk, but
+ * nothing writes one any more — they are hand-authored, and the generation path
+ * has had no way to produce one since the react format landed.
  *
  * The caller is responsible for having run the checks — nothing unchecked
  * should reach the disk.
@@ -1148,32 +1512,25 @@ function withNewline(text: string): string {
 export function saveCard(opts: {
   deckId: string;
   meta: CardMeta;
-  /** `format: "react"` — the `card.tsx` module. */
-  source?: string;
-  /** `format: "react"` — the compiled bundle from {@link compileCard}. */
-  js?: string;
-  /** `format: "html"` — the complete document. */
-  html?: string;
+  /** The `card.tsx` module. */
+  source: string;
+  /**
+   * The compiled bundle from {@link compileCard}. Never written to disk — it is
+   * the evidence that `source` builds, which is what makes it safe to save.
+   */
+  js: string;
   /** Overrides `PATHS.decks`; tests write into a throwaway tree. */
   decksDir?: string;
 }): SavedCard {
   const deckId = safeDeckId(opts.deckId);
   const cardsDir = join(opts.decksDir ?? PATHS.decks, deckId, "cards");
-  const react = opts.meta.format === "react";
 
-  if (react && (!opts.source || !opts.js)) {
+  if (!opts.source || !opts.js) {
     throw new LlmError(
       500,
       "card_incomplete",
-      'a `format: "react"` card needs both its card.tsx source and its ' +
-        "compiled card.js before it can be saved",
-    );
-  }
-  if (!react && !opts.html) {
-    throw new LlmError(
-      500,
-      "card_incomplete",
-      'a `format: "html"` card needs its card.html document before it can be saved',
+      "a card needs its card.tsx source, and a successful compile of it, " +
+        "before it can be saved",
     );
   }
 
@@ -1185,12 +1542,7 @@ export function saveCard(opts: {
   }
 
   mkdirSync(dir, { recursive: true });
-  if (react) {
-    writeFileSync(join(dir, "card.tsx"), withNewline(opts.source!), "utf8");
-    writeFileSync(join(dir, "card.js"), withNewline(opts.js!), "utf8");
-  } else {
-    writeFileSync(join(dir, "card.html"), opts.html!, "utf8");
-  }
+  writeFileSync(join(dir, "card.tsx"), withNewline(opts.source), "utf8");
   writeFileSync(
     join(dir, "meta.json"),
     `${JSON.stringify(opts.meta, null, 2)}\n`,

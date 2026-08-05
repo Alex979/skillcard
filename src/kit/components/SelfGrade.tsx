@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import type { Grade } from "../../shared/types";
 import { GRADES } from "../../shared/types";
+import { typingInAField } from "../keys";
 
 const HINTS: Record<Grade, string> = {
   again: "Blank — show it soon",
@@ -34,8 +35,7 @@ export function SelfGrade({
     if (!digitKeys || disabled) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
-      const el = document.activeElement;
-      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) return;
+      if (typingInAField()) return;
       const index = "1234".indexOf(event.key);
       if (index === -1) return;
       event.preventDefault();

@@ -9,3 +9,7 @@ data/
 # Decks are local user data; only the demo seed deck is committed.
 decks/*
 !decks/demo/
+
+# Compiled card bundles are build output, never a source: the registry compiles
+# card.tsx in memory on demand, so nothing reads a card.js off disk.
+decks/**/card.js

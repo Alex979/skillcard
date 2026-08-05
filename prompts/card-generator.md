@@ -9,6 +9,11 @@ at the last line of code. You may look things up with the `view_component` tool
 (section 2) as often as you like first; the rule is on your **final** reply, which
 is the module alone.
 
+If you fence the module anyway, fence it **once**: one ` ```tsx ` block containing
+the whole card, no second block with an alternative version, and no code shown
+loose alongside it. A reply the extractor cannot resolve to exactly one module is
+rejected outright rather than guessed at.
+
 ---
 
 ## 1. The card module
@@ -147,8 +152,15 @@ The tokens:
 The iframe is `sandbox="allow-scripts"` **without** `allow-same-origin`, and the
 whole card is inlined into it. That means:
 
-- **No network access of any kind.** No `fetch`, no CDN, no external stylesheet, no
-  web font, no remote image. Every asset is inline or a `data:` URI.
+- **The card may not touch the network.** No `fetch`, no `XMLHttpRequest`, no
+  `WebSocket`, no `EventSource`, no `sendBeacon`, no CDN, no external stylesheet, no
+  web font, no remote image. Every asset is inline or a `data:` URI. This is
+  checked statically: a rejected card costs you a repair round.
+- **No absolute URLs anywhere in the file** — not in `src`/`href`, not in CSS
+  `url()`, and not in text the card displays. A checker cannot tell a link the card
+  would load from one it merely prints, so it rejects both. When a URL is part of
+  the subject matter, write it without a scheme: `api.example.com/users`, not
+  `https://api.example.com/users`.
 - **No storage.** `localStorage` / `sessionStorage` / cookies throw or are useless.
   State lives in React state.
 - **No `crypto.randomUUID()`** — it throws in an insecure context. Use a counter.

@@ -275,18 +275,32 @@ export function startTrace(
   return trace;
 }
 
+/** Token counts, in the one shape the whole server agrees on. */
+export interface NormalizedUsage {
+  /** Uncached input tokens — *never* the cache-inclusive total. */
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
 /**
- * Model `usage` → Langfuse `usageDetails`. Tolerates a missing field.
+ * The single token-usage normalizer. Every consumer — the `done` event a card
+ * sees on `/api/llm` ({@link import("./llm").wireUsage}) and the Langfuse
+ * observation for the same call ({@link usageDetails}) — goes through this, so
+ * the two can no longer disagree about the same usage object.
  *
- * Reads the AI SDK's normalized usage object (camelCase, with the cache counts
- * under `inputTokenDetails`) and falls back to Anthropic's raw snake_case shape,
- * so a `usage.raw` payload still measures correctly. The *emitted* keys are
- * unchanged either way — Langfuse dashboards are built on them.
+ * Reads the AI SDK's normalized shape (camelCase, cache counts under
+ * `inputTokenDetails`) and falls back to Anthropic's raw snake_case one, so a
+ * `usage.raw` payload still measures correctly.
  *
- * Note the SDK's `inputTokens` is the total *including* cached tokens, whereas
- * `input` here has always meant the uncached count (`noCacheTokens`).
+ * `input` is the **uncached** count. The SDK's `inputTokens` is the total
+ * *including* cached tokens, so when `noCacheTokens` is missing the cache
+ * counts are subtracted back out rather than reported as fresh input — a cached
+ * 60k-token prompt is not 60k tokens of new input, whichever consumer is
+ * asking.
  */
-export function usageDetails(usage: unknown): Record<string, number> {
+export function normalizeUsage(usage: unknown): NormalizedUsage {
   const u = (usage ?? {}) as Record<string, unknown>;
   const inputDetails = (u.inputTokenDetails ?? {}) as Record<string, unknown>;
 
@@ -310,6 +324,18 @@ export function usageDetails(usage: unknown): Record<string, number> {
       : undefined,
   );
   const output = first(u.outputTokens, u.output_tokens);
+
+  return { input, output, cacheRead, cacheWrite };
+}
+
+/**
+ * Model `usage` → Langfuse `usageDetails`. Tolerates a missing field.
+ *
+ * The counts come from {@link normalizeUsage}; the *emitted* keys are what is
+ * fixed here — Langfuse dashboards are built on them.
+ */
+export function usageDetails(usage: unknown): Record<string, number> {
+  const { input, output, cacheRead, cacheWrite } = normalizeUsage(usage);
 
   const details: Record<string, number> = { input, output, total: input + output };
   if (cacheRead > 0) details.cache_read_input_tokens = cacheRead;

@@ -50,6 +50,21 @@ function applyTheme(theme: Theme | undefined): void {
   }
 }
 
+/**
+ * The one piece of markup the runtime owns rather than the card: what the frame
+ * shows when there is no card to show. Both fatal paths — a card that threw
+ * while rendering, and a `card.tsx` that never exported a component — render
+ * through this, so the two states cannot drift apart.
+ */
+function Fatal({ title, body }: { title: string; body: string }) {
+  return (
+    <div className="sc-fatal">
+      <h1 className="sc-fatal__title">{title}</h1>
+      <p className="sc-fatal__body">{body}</p>
+    </div>
+  );
+}
+
 class CardErrorBoundary extends Component<
   { children: ReactNode },
   { message: string | null }
@@ -67,12 +82,7 @@ class CardErrorBoundary extends Component<
 
   render() {
     if (this.state.message === null) return this.props.children;
-    return (
-      <div className="sc-fatal">
-        <h1 className="sc-fatal__title">This card crashed</h1>
-        <p className="sc-fatal__body">{this.state.message}</p>
-      </div>
-    );
+    return <Fatal title="This card crashed" body={this.state.message} />;
   }
 }
 
@@ -165,17 +175,9 @@ export function boot(exports: unknown): void {
     // error, not time out waiting for a card that will never start.
     sendToHost("card:ready");
     container.innerHTML = "";
-    const box = document.createElement("div");
-    box.className = "sc-fatal";
-    const title = document.createElement("h1");
-    title.className = "sc-fatal__title";
-    title.textContent = "This card could not start";
-    const body = document.createElement("p");
-    body.className = "sc-fatal__body";
-    body.textContent = message;
-    box.appendChild(title);
-    box.appendChild(body);
-    container.appendChild(box);
+    createRoot(container).render(
+      <Fatal title="This card could not start" body={message} />,
+    );
     return;
   }
 

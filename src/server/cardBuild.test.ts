@@ -8,12 +8,15 @@
  * has no network).
  */
 import { describe, expect, test } from "bun:test";
+import { resolve } from "node:path";
+import { PATHS } from "./paths";
 import {
   CARD_IMPORT_ALLOWLIST,
   CardCompileError,
   buildVendorChunk,
   compileCard,
 } from "./cardBuild";
+import { cardRuntimeRoutes } from "./cardRuntimeRoutes";
 import { buildReactSrcDoc } from "../web/CardFrame";
 
 /** Mirrors `moduleValue()` in src/kit/runtime/registry.ts. */
@@ -163,6 +166,84 @@ describe("compileCard", () => {
     }
   });
 
+  test.each([
+    ["a relative sibling", "./secret"],
+    ["a relative escape", "../../README.md"],
+    ["a deep relative escape", "./../../package.json"],
+    ["a POSIX absolute path", "/etc/passwd"],
+    ["a Windows absolute path", "C:\\Windows\\win.ini"],
+    ["a Windows absolute path with forward slashes", "C:/Windows/win.ini"],
+    ["a UNC-ish path", "\\\\server\\share\\secret.txt"],
+  ])(
+    "a path import (%s) is rejected, and nothing from disk is bundled",
+    async (_label, specifier) => {
+      const source =
+        `import secret from ${JSON.stringify(specifier)};\n` +
+        `export default function Card() {\n` +
+        `  return <pre>{String(secret)}</pre>;\n` +
+        `}\n`;
+
+      let thrown: unknown;
+      let js: string | undefined;
+      try {
+        js = (await compileCard(source)).js;
+      } catch (err) {
+        thrown = err;
+      }
+
+      expect(js).toBeUndefined();
+      expect(thrown).toBeInstanceOf(CardCompileError);
+      const error = thrown as CardCompileError;
+      expect(error.kind).toBe("disallowed-import");
+      expect(error.specifiers).toEqual([specifier]);
+      expect(error.message).toContain(JSON.stringify(specifier));
+    },
+  );
+
+  test("a card cannot read a real file off the filesystem by path", async () => {
+    // package.json certainly exists and has recognisable contents. The bundle
+    // is served verbatim by GET /api/cards/:id, so a card that can import it
+    // can exfiltrate it — the compile has to fail before the file is read.
+    const absolute = resolve(PATHS.root, "package.json");
+    const specifiers = [
+      "../package.json",
+      "../../package.json",
+      absolute,
+      absolute.split("\\").join("/"),
+    ];
+
+    for (const specifier of specifiers) {
+      const source =
+        `import pkg from ${JSON.stringify(specifier)};\n` +
+        `export const leaked = JSON.stringify(pkg);\n` +
+        `export default function Card() {\n` +
+        `  return <pre>{leaked}</pre>;\n` +
+        `}\n`;
+
+      let thrown: unknown;
+      let js = "";
+      try {
+        js = (await compileCard(source)).js;
+      } catch (err) {
+        thrown = err;
+      }
+      expect(js).toBe("");
+      expect(thrown).toBeInstanceOf(CardCompileError);
+      // `disallowed-import`, not `build-failed`: the resolution was refused on
+      // sight rather than attempted and happening to fail.
+      expect((thrown as CardCompileError).kind).toBe("disallowed-import");
+      expect((thrown as CardCompileError).specifiers).toEqual([specifier]);
+    }
+  });
+
+  test("a card with no imports at all still compiles", async () => {
+    const compiled = await compileCard(
+      "export default function Card() {\n  return <div>hi</div>;\n}\n",
+    );
+    expect(compiled.libs).toEqual([]);
+    expect(compiled.js).toContain("__SC_CARD");
+  });
+
   test("a syntax error throws CardCompileError, not an AggregateError", async () => {
     let thrown: unknown;
     try {
@@ -204,6 +285,51 @@ describe("buildVendorChunk", () => {
   });
 });
 
+describe("GET /api/card-runtime", () => {
+  test("carries an ETag and answers a matching If-None-Match with 304", async () => {
+    const res = await cardRuntimeRoutes.request("/?chunk=core");
+    expect(res.status).toBe(200);
+    const etag = res.headers.get("etag");
+    expect(etag).toMatch(/^"[\w-]+"$/);
+    expect((await res.text()).length).toBeGreaterThan(1000);
+
+    // The client's whole invalidation story: revalidate, get a 304, keep the
+    // copy it already has. Without a validator it re-downloads 170KB per card
+    // mount, or worse, injects a stale runtime after a `bun --watch` restart.
+    const fresh = await cardRuntimeRoutes.request("/?chunk=core", {
+      headers: { "if-none-match": etag! },
+    });
+    expect(fresh.status).toBe(304);
+    expect(fresh.headers.get("etag")).toBe(etag);
+    expect(await fresh.text()).toBe("");
+
+    // A weak tag, and a list of candidates, both still match.
+    const weak = await cardRuntimeRoutes.request("/?chunk=core", {
+      headers: { "if-none-match": `"other", W/${etag!}` },
+    });
+    expect(weak.status).toBe(304);
+
+    // A tag from an older build does not.
+    const stale = await cardRuntimeRoutes.request("/?chunk=core", {
+      headers: { "if-none-match": '"nope"' },
+    });
+    expect(stale.status).toBe(200);
+    expect((await stale.text()).length).toBeGreaterThan(1000);
+
+    // Each chunk is validated independently.
+    const three = await cardRuntimeRoutes.request("/?chunk=three");
+    expect(three.headers.get("etag")).not.toBe(etag);
+  });
+
+  test("an unknown chunk is a 400, not a 304", async () => {
+    const res = await cardRuntimeRoutes.request("/?chunk=jquery", {
+      headers: { "if-none-match": "*" },
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe("unknown_chunk");
+  });
+});
+
 describe("buildReactSrcDoc", () => {
   test("assembles the shell in registry → card → boot order", () => {
     const doc = buildReactSrcDoc({
@@ -217,15 +343,17 @@ describe("buildReactSrcDoc", () => {
     expect(doc).not.toContain("chunk=three");
   });
 
-  test("the three chunk lands between core and the card", () => {
+  test("library chunks land between core and the card, in order", () => {
     const doc = buildReactSrcDoc({
       title: "Demo",
       core: "/*core*/",
-      three: "/*three*/",
+      libs: ["/*three*/", "/*second*/"],
       js: "/*card*/",
     });
     expect(doc.indexOf("/*core*/")).toBeLessThan(doc.indexOf("/*three*/"));
-    expect(doc.indexOf("/*three*/")).toBeLessThan(doc.indexOf("/*card*/"));
+    expect(doc.indexOf("/*three*/")).toBeLessThan(doc.indexOf("/*second*/"));
+    expect(doc.indexOf("/*second*/")).toBeLessThan(doc.indexOf("/*card*/"));
+    expect(doc.indexOf("/*card*/")).toBeLessThan(doc.indexOf("__SC_BOOT"));
   });
 
   test("a </script> inside bundled code cannot break out of the tag", () => {

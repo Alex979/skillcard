@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CardBrief, GenerateResult, StageEvent } from "../shared/types";
-import { CardFrame } from "./CardFrame";
+import { CardFrame, type CardFramePhase } from "./CardFrame";
 import { fixCard, generateCard, keepCard, type GenerateEvents } from "./generateApi";
 import { Overlay } from "./Overlay";
 import { readCardTheme } from "./theme";
-import { randomSeed, uid } from "./uid";
+import { randomSeed, uid } from "../shared/uid";
 
 /**
  * Journey 1 (SPEC §6): describe a card, watch it get written, preview it live,
@@ -18,7 +18,19 @@ import { randomSeed, uid } from "./uid";
  * nothing has been saved and there is no scheduler state to advance.
  */
 
+/**
+ * How long the card itself gets to send `card:ready` — timed from the moment
+ * the iframe is actually mounted, not from the moment the result arrives.
+ *
+ * Those are very different instants for a react card: the frame first has to
+ * fetch the vendor chunks, and the first one after a server start pays for a
+ * cold `Bun.build`. Timing from the result made a perfectly good card look like
+ * it threw on load, and that verdict fed the repair loop.
+ */
 const READY_TIMEOUT_MS = 5000;
+
+/** The separate, much looser budget for fetching/building the vendor chunks. */
+const RUNTIME_TIMEOUT_MS = 45000;
 
 const STAGE_LABEL: Record<StageEvent["stage"], string> = {
   brief: "Writing the brief",
@@ -88,7 +100,10 @@ export function GeneratePanel({ deckId, onClose, onSaved }: Props) {
   const [showFix, setShowFix] = useState(false);
   const [complaint, setComplaint] = useState("");
   const [attempt, setAttempt] = useState(0);
-  const [ready, setReady] = useState<"waiting" | "ready" | "timeout">("waiting");
+  const [ready, setReady] = useState<
+    "waiting" | "ready" | "timeout" | "runtime-timeout"
+  >("waiting");
+  const [phase, setPhase] = useState<CardFramePhase | null>(null);
   const [note, setNote] = useState<string | null>(null);
 
   const abort = useRef<AbortController | null>(null);
@@ -98,15 +113,22 @@ export function GeneratePanel({ deckId, onClose, onSaved }: Props) {
 
   useEffect(() => () => abort.current?.abort(), []);
 
-  // The load check. Restarted on every new preview via `attempt`.
+  // The load check. Restarted on every new preview via `attempt`, and armed off
+  // the frame's phase: the runtime gets its own (long) budget, the card gets the
+  // strict one only once there is an iframe that could answer.
   useEffect(() => {
-    if (!result) return;
+    if (!result || ready !== "waiting") return;
+    if (phase === null || phase === "failed") return; // nothing to wait for
+    const stuckRuntime = phase === "loading";
     const timer = window.setTimeout(
-      () => setReady((r) => (r === "waiting" ? "timeout" : r)),
-      READY_TIMEOUT_MS,
+      () =>
+        setReady((r) =>
+          r === "waiting" ? (stuckRuntime ? "runtime-timeout" : "timeout") : r,
+        ),
+      stuckRuntime ? RUNTIME_TIMEOUT_MS : READY_TIMEOUT_MS,
     );
     return () => window.clearTimeout(timer);
-  }, [result, attempt]);
+  }, [result, attempt, phase, ready]);
 
   const events: GenerateEvents = {
     onStage: (event) => setStages((list) => [...list, event]),
@@ -114,6 +136,7 @@ export function GeneratePanel({ deckId, onClose, onSaved }: Props) {
     onResult: (r) => {
       setResult(r);
       setReady("waiting");
+      setPhase(null);
       setNote(null);
       setShowFix(false);
       setAttempt((n) => n + 1);
@@ -141,17 +164,12 @@ export function GeneratePanel({ deckId, onClose, onSaved }: Props) {
   const onGenerate = () =>
     start((e, signal) => generateCard({ deckId, prompt: prompt.trim() }, e, signal));
 
-  // A react preview carries its `card.tsx`; a legacy one carries its document.
-  // Both routes take whichever is present and infer the format from it.
-  const cardBody = (r: GenerateResult) =>
-    r.source ? { source: r.source } : { html: r.html };
-
   const onFix = () => {
     if (!result || !complaint.trim()) return;
     const text = complaint.trim();
     setComplaint("");
     start((e, signal) =>
-      fixCard({ brief: result.brief, ...cardBody(result), complaint: text }, e, signal),
+      fixCard({ brief: result.brief, source: result.source, complaint: text }, e, signal),
     );
   };
 
@@ -164,7 +182,7 @@ export function GeneratePanel({ deckId, onClose, onSaved }: Props) {
         deckId,
         brief: result.brief,
         meta: result.meta,
-        ...cardBody(result),
+        source: result.source,
         userPrompt: prompt.trim(),
       });
       onSaved(saved.cardId);
@@ -276,10 +294,26 @@ export function GeneratePanel({ deckId, onClose, onSaved }: Props) {
             <div className="banner">
               <span>
                 The card never sent <code>card:ready</code> within{" "}
-                {READY_TIMEOUT_MS / 1000}s — it probably threw on load. Fix or
-                regenerate it.
+                {READY_TIMEOUT_MS / 1000}s of its frame mounting — it probably
+                threw on load. Fix or regenerate it.
               </span>
             </div>
+          )}
+          {ready === "runtime-timeout" && (
+            <div className="banner">
+              <span>
+                The card runtime has not finished loading after{" "}
+                {RUNTIME_TIMEOUT_MS / 1000}s. This is the host’s vendor chunk
+                fetch, not the card: check that the server is still up. The card
+                itself has not been judged.
+              </span>
+            </div>
+          )}
+          {phase === "loading" && ready === "waiting" && (
+            <p className="text-[13px] text-muted">
+              Loading the card runtime… the first react card after a server
+              start builds the vendor chunks, which takes a few seconds.
+            </p>
           )}
           {note && <p className="text-[13px] text-muted">{note}</p>}
 
@@ -290,12 +324,12 @@ export function GeneratePanel({ deckId, onClose, onSaved }: Props) {
             <CardFrame
               key={`${result.meta.id}-${attempt}`}
               meta={result.meta}
-              html={result.html}
               js={result.js}
               sessionId={sessionId}
               seed={seed}
               theme={theme}
               onReady={() => setReady("ready")}
+              onPhase={setPhase}
               onComplete={(outcome) =>
                 setNote(
                   `Card completed${outcome?.grade ? ` with grade “${outcome.grade}”` : ""}` +

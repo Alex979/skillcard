@@ -11,10 +11,10 @@ import type {
 import type { CardRegistry } from "./decks";
 import { describeError, LlmError } from "./llm";
 import { normalizeBrief } from "./generate";
+import { mapPool } from "./pool";
 import { noopTrace, startTrace, type TraceSpan } from "./telemetry";
 import {
   buildAndCheckCard,
-  checkCard,
   generateEffort,
   generateMaxTokens,
   generateModelId,
@@ -188,12 +188,8 @@ async function implementAndCheck(opts: {
   return {
     brief,
     meta,
-    format: "react",
     source,
     js: compiled.js,
-    // Legacy field: the `result` event shape is frozen, and an html-format
-    // client reads `html`. React cards have no document of their own.
-    html: "",
     model: generateModelId(),
     warnings,
   };
@@ -267,10 +263,6 @@ export function createGenerateApi(registry: CardRegistry) {
    * previous `card.tsx` and the complaint in context: same concept, repaired
    * execution. Regenerate (a fresh interpretation) is the client re-POSTing
    * `/api/generate` with the same prompt — that is the whole point of the split.
-   *
-   * `html` is still accepted in place of `source` so a client holding an older
-   * preview can still ask for a fix; the model is told to write a react card
-   * either way.
    */
   api.post("/fix", async (c) => {
     let brief: CardBrief;
@@ -279,11 +271,7 @@ export function createGenerateApi(registry: CardRegistry) {
     try {
       const body = await readJson(c);
       brief = normalizeBrief(body.brief);
-      previousSource = asString(
-        body.source ?? body.html,
-        "source",
-        400_000,
-      );
+      previousSource = asString(body.source, "source", 400_000);
       complaint = asString(body.complaint, "complaint");
     } catch (err) {
       const { status, code, message } = describeError(err);
@@ -331,12 +319,16 @@ export function createGenerateApi(registry: CardRegistry) {
    *
    * The commit point of journey 1: re-runs validation server-side (the client
    * is never trusted to have run it), writes the card package, creates the deck
-   * if it is new, reindexes, and returns the saved card.
+   * if it is new, indexes the one new card, and returns it.
    *
-   * The client sends **source, not the bundle**: `card.js` is recompiled here
-   * from the `card.tsx` being kept, so what is written to disk is provably the
-   * build of what was checked. A body carrying `html` instead is taken as a
-   * legacy `format: "html"` card and validated the old way.
+   * The client sends **source, not the bundle**: the `card.tsx` being kept is
+   * recompiled here, so the card that lands on disk is provably the one that
+   * was checked rather than whatever the preview claimed to be showing.
+   *
+   * React only, because that is the only thing generation produces — `source`
+   * is required and there is no other body this route understands. Legacy
+   * `format: "html"` cards are hand-authored and served straight from disk;
+   * they never came through here.
    *
    * `meta` is rebuilt from the brief rather than taken from the request, so what
    * lands on disk always conforms to §2.1 regardless of what the client sent;
@@ -348,15 +340,9 @@ export function createGenerateApi(registry: CardRegistry) {
       const deckId = safeDeckId(asString(body.deckId, "deckId", 200));
       const brief = normalizeBrief(body.brief);
       const userPrompt = asString(body.userPrompt, "userPrompt");
-      const isReact = typeof body.source === "string";
-      const cardBody = asString(
-        isReact ? body.source : body.html,
-        isReact ? "source" : "html",
-        400_000,
-      );
+      const source = asString(body.source, "source", 400_000);
 
       const meta = metaFromBrief(brief, generatorFor(userPrompt, brief));
-      if (!isReact) delete meta.format;
       const previewed = (body.meta ?? {}) as Partial<CardMeta>;
       if (
         typeof previewed.id === "string" &&
@@ -366,10 +352,8 @@ export function createGenerateApi(registry: CardRegistry) {
         meta.id = previewed.id;
       }
 
-      const built = isReact
-        ? await buildAndCheckCard(meta, cardBody)
-        : { problems: checkCard(meta, cardBody), compiled: null };
-      if (built.problems.length > 0) {
+      const built = await buildAndCheckCard(meta, source);
+      if (built.problems.length > 0 || !built.compiled) {
         throw new LlmError(
           422,
           "checks_failed",
@@ -377,10 +361,11 @@ export function createGenerateApi(registry: CardRegistry) {
         );
       }
 
-      const saved = isReact
-        ? saveCard({ deckId, meta, source: cardBody, js: built.compiled!.js })
-        : saveCard({ deckId, meta, html: cardBody });
-      registry.refresh();
+      const saved = saveCard({ deckId, meta, source, js: built.compiled.js });
+      // One card was written, so exactly one card is indexed: a full `refresh()`
+      // here would re-read and re-validate every meta.json in the tree
+      // synchronously to learn something already known.
+      registry.registerCard(saved.deckId, saved.path);
       console.log(`[skillcard] saved generated card ${saved.path}`);
 
       return c.json({ ok: true, ...saved, meta });
@@ -503,28 +488,4 @@ export function createGenerateApi(registry: CardRegistry) {
   });
 
   return api;
-}
-
-/**
- * Bounded-concurrency map. Deck builds run a few cards at a time — serial
- * builds of ten cards take long enough that the user gives up, and unbounded
- * parallelism just trades that for a rate limit.
- */
-async function mapPool<T>(
-  items: T[],
-  limit: number,
-  run: (item: T, index: number) => Promise<void>,
-): Promise<void> {
-  let next = 0;
-  const workers = Array.from(
-    { length: Math.max(1, Math.min(limit, items.length)) },
-    async () => {
-      for (;;) {
-        const index = next++;
-        if (index >= items.length) return;
-        await run(items[index]!, index);
-      }
-    },
-  );
-  await Promise.all(workers);
 }

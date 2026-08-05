@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import type { ReactNode } from "react";
+import { typingInAField } from "../keys";
 
 export interface Choice {
   /** Stable identity — not the position, so options can be shuffled by seed. */
@@ -19,19 +20,6 @@ export interface ChoiceGroupProps {
   disabled?: boolean;
   /** Bind digits 1–9 to the first nine choices. Default `true`. */
   digitKeys?: boolean;
-}
-
-/** Definitely typed as "the learner is typing", so a digit shortcut must not steal the key. */
-function typingInAField(): boolean {
-  const el = document.activeElement;
-  if (!el) return false;
-  const tag = el.tagName;
-  return (
-    tag === "INPUT" ||
-    tag === "TEXTAREA" ||
-    tag === "SELECT" ||
-    (el as HTMLElement).isContentEditable === true
-  );
 }
 
 /** A single-select list of answers, keyboard-navigable with digit shortcuts and colour-coded on reveal. */

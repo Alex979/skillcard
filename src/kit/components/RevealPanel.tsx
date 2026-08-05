@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { Button } from "./Button";
+import { focusOnButton, typingInAField } from "../keys";
 
 export interface RevealPanelProps {
   /** What is hidden until the learner asks for it. */
@@ -35,10 +36,9 @@ export function RevealPanel({
     if (!hotkeys || isRevealed) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== "Enter" && event.key !== " ") return;
-      const el = document.activeElement;
-      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) return;
+      if (typingInAField()) return;
       // A focused button already handles Enter/Space itself — let it.
-      if (el && el.tagName === "BUTTON") return;
+      if (focusOnButton()) return;
       event.preventDefault();
       reveal();
     }

@@ -33,6 +33,7 @@ import {
   wireUsage,
 } from "./llm";
 import { createGenerateApi } from "./generateRoutes";
+import { mapPool } from "./pool";
 import { noopTrace, startTrace, usageDetails } from "./telemetry";
 
 /**
@@ -81,18 +82,31 @@ async function primeStream(options: {
 
 /**
  * The body a card is delivered with (SPEC §2.1). `format: "react"` ships the
- * compiled `card.js` — recompiled by the registry if `card.tsx` is newer — and
- * everything else ships the `card.html` document, exactly as before.
+ * bundle the registry compiles from `card.tsx`, and everything else ships the
+ * `card.html` document, exactly as before.
+ *
+ * `meta.libs` is overridden from the compile rather than trusted from disk: the
+ * compiler is the only thing that knows which allowlisted libraries a module
+ * actually imports, and the host injects vendor chunks from that field, so a
+ * hand-edit that adds `three` has to be reflected here or the card boots
+ * without the library it just started importing.
  */
 async function cardBody(
   registry: CardRegistry,
   card: IndexedCard,
-): Promise<Pick<QueueItem, "format" | "html" | "js">> {
+): Promise<Pick<QueueItem, "html" | "js" | "meta">> {
   if (card.meta.format === "react") {
-    return { format: "react", js: await registry.js(card.id) };
+    const { js, libs } = await registry.bundle(card.id);
+    const meta = { ...card.meta };
+    if (libs.length > 0) meta.libs = libs;
+    else delete meta.libs;
+    return { js, meta };
   }
-  return { format: "html", html: registry.html(card.id) };
+  return { html: registry.html(card.id), meta: card.meta };
 }
+
+/** How many cards the queue compiles at a time. */
+const QUEUE_BUILD_CONCURRENCY = 4;
 
 function summarize(
   db: Database,
@@ -365,20 +379,26 @@ export function createApi(db: Database, registry: CardRegistry) {
       });
 
     // One card that will not compile must not take the whole queue with it: it
-    // is queued without a body, the frame reports it, and the reason is on
-    // `registry.errors` where every other card-loading failure surfaces.
-    const items: QueueItem[] = await Promise.all(
-      queued.map(async ({ card }) => {
+    // is queued without a body but *with* `error`, which the host renders as a
+    // banner over a skip control. An item without a body must always carry one
+    // — a bodyless, errorless item mounts as a blank frame that never signals
+    // ready, which dead-ends the session with nothing to click.
+    const items: QueueItem[] = await mapPool(
+      queued,
+      QUEUE_BUILD_CONCURRENCY,
+      async ({ card }) => {
         const summary = summarize(db, card, now);
         try {
           return { ...summary, ...(await cardBody(registry, card)) };
         } catch (err) {
-          console.error(
-            `[skillcard] could not build ${card.path}: ${(err as Error).message}`,
-          );
-          return { ...summary, format: card.meta.format };
+          const message = (err as Error).message;
+          console.error(`[skillcard] could not build ${card.path}: ${message}`);
+          return {
+            ...summary,
+            error: `This card could not be loaded: ${message}`,
+          };
         }
-      }),
+      },
     );
     return c.json({ deck: deck ?? null, mode, count: items.length, items });
   });

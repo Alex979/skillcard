@@ -10,6 +10,7 @@
  * the whole card, and every hook subscribes through it. The wire format is
  * frozen — nothing here may add, rename, or reorder a message type.
  */
+import { uid } from "../shared/uid";
 
 /** Handler for one inbound host message. `payload` is never undefined. */
 export type HostMessageHandler = (
@@ -61,15 +62,12 @@ let counter = 0;
 /**
  * A fresh service `requestId`.
  *
- * Deliberately **not** `crypto.randomUUID()`: that throws outside a secure
- * context, and the card frame is an opaque origin served over whatever the host
- * page was served over (see `src/web/uid.ts`). A counter plus time plus a little
- * randomness is more than enough — these ids only correlate a reply with its
- * request inside one card session.
+ * The randomness comes from `uid()` in `src/shared/uid.ts` — see there for why
+ * `crypto.randomUUID()` is not an option inside a card frame. The counter is on
+ * top of it and is what actually guarantees uniqueness: these ids only have to
+ * correlate a reply with its request inside one card session.
  */
 export function nextRequestId(prefix: string): string {
   counter += 1;
-  return `${prefix}-${counter}-${Date.now().toString(36)}-${Math.random()
-    .toString(36)
-    .slice(2, 8)}`;
+  return uid(`${prefix}-${counter}-`);
 }

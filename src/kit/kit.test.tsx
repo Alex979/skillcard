@@ -11,7 +11,17 @@ import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { HostInitPayload } from "../shared/types";
 import { CardProvider, useCard } from "./context";
-import { runCasesInline } from "./components/CodeRunner";
+import {
+  WORKER_SRC,
+  executeRun,
+  runCasesInline,
+} from "./components/CodeRunner";
+import type {
+  RunRequest,
+  SpawnedWorker,
+  WorkerLike,
+} from "./components/CodeRunner";
+import { focusOnButton, typingInAField } from "./keys";
 import type { CodeCase } from "./index";
 import {
   Button,
@@ -246,5 +256,242 @@ describe("CodeRunner's inline runner", () => {
     );
     expect(results[0].threw).toContain("nope");
     expect(results[1].value).toBe(7);
+  });
+});
+
+/**
+ * The **worker** path — CodeRunner's default, and until now the untested one.
+ *
+ * There is no DOM here, so the runner takes its worker from an injectable
+ * `spawn`. The double below is not a mock of the grading: it actually evaluates
+ * `WORKER_SRC` (the same string the component turns into a blob URL) and
+ * structured-clones every message in both directions, exactly as a browser
+ * would. That is what makes these tests a drift guard — the semantics they
+ * assert are the ones the worker really implements.
+ */
+describe("CodeRunner's worker runner", () => {
+  interface Fake {
+    spawn: () => SpawnedWorker;
+    /** How many workers were asked for — a latched fallback must ask only once. */
+    spawns: number;
+    releases: number;
+  }
+
+  /** @param mute — a worker that boots but never answers, for the timeout path. */
+  function fakeWorker(mute = false): Fake {
+    const fake: Fake = {
+      spawns: 0,
+      releases: 0,
+      spawn(): SpawnedWorker {
+        fake.spawns += 1;
+        let alive = true;
+
+        const scope = {
+          onmessage: null as ((event: { data: unknown }) => void) | null,
+          postMessage(data: unknown) {
+            // The browser clones on the way out too; a non-cloneable return
+            // value must hit the worker's own JSON fallback, not this test.
+            const cloned = structuredClone(data);
+            queueMicrotask(() => {
+              if (alive) worker.onmessage?.({ data: cloned });
+            });
+          },
+        };
+        // `self` inside WORKER_SRC resolves to the parameter, not the global.
+        new Function("self", WORKER_SRC)(scope);
+
+        const worker: WorkerLike = {
+          onmessage: null,
+          onerror: null,
+          postMessage(data: unknown) {
+            // Throws DataCloneError for anything structured clone refuses —
+            // synchronously, in the caller, which is the whole point.
+            const cloned = structuredClone(data);
+            queueMicrotask(() => {
+              if (alive && !mute) scope.onmessage?.({ data: cloned });
+            });
+          },
+          terminate() {
+            alive = false;
+          },
+        };
+
+        return {
+          worker,
+          release() {
+            alive = false;
+            fake.releases += 1;
+          },
+        };
+      },
+    };
+    return fake;
+  }
+
+  const ROTATE = `function rotate(nums, k) {
+    nums.splice(0, nums.length, ...nums.slice(k), ...nums.slice(0, k));
+    return nums;
+  }`;
+
+  function request(over: Partial<RunRequest> = {}): RunRequest {
+    return {
+      source: ROTATE,
+      functionName: "rotate",
+      cases: [
+        { args: [[1, 2, 3, 4], 1], expected: [2, 3, 4, 1] },
+        { args: [[9, 8], 0], expected: [9, 8] },
+      ],
+      timeoutMs: 50,
+      ...over,
+    };
+  }
+
+  test("grades a run with exactly the semantics of the inline path", async () => {
+    const fake = fakeWorker();
+    const viaWorker = await executeRun(request(), { spawn: fake.spawn });
+    const viaInline = await executeRun(request(), {
+      workerBroken: { current: true },
+    });
+
+    expect(viaWorker.kind).toBe("graded");
+    expect(viaInline.kind).toBe("graded");
+    if (viaWorker.kind !== "graded" || viaInline.kind !== "graded") return;
+    expect(viaWorker.runner).toBe("worker");
+    expect(viaInline.runner).toBe("inline");
+    // Value, mutation detection and throw capture all come from the one
+    // `executeCases` both paths run, so this equality is not a coincidence.
+    expect(viaWorker.raw).toEqual(viaInline.raw);
+    expect(viaWorker.raw[0].value).toEqual([2, 3, 4, 1]);
+    expect(viaWorker.raw[0].mutated).toBe(true);
+    expect(viaWorker.raw[1].mutated).toBe(false);
+    expect(fake.releases).toBe(1);
+  });
+
+  test("reports a throwing case from the worker without losing the others", async () => {
+    const fake = fakeWorker();
+    const outcome = await executeRun(
+      request({
+        source: `function rotate(nums, k) { if (k === 0) throw new Error("nope"); return nums; }`,
+      }),
+      { spawn: fake.spawn },
+    );
+    expect(outcome.kind).toBe("graded");
+    if (outcome.kind !== "graded") return;
+    expect(outcome.raw[0].value).toEqual([1, 2, 3, 4]);
+    expect(outcome.raw[1].threw).toContain("nope");
+  });
+
+  test("the worker's fatal messages match the inline path word for word", async () => {
+    const fake = fakeWorker();
+    for (const source of ["function rotate( {", "const x = 1;"]) {
+      const worker = await executeRun(request({ source }), { spawn: fake.spawn });
+      const inline = await executeRun(request({ source }), {
+        workerBroken: { current: true },
+      });
+      expect(worker.kind).toBe("fatal");
+      expect(worker).toEqual(inline);
+    }
+  });
+
+  /**
+   * The regression this suite exists for. `debounce(fn, ms)` — the shape of one
+   * of this repo's own generated samples — hands the runner a function-valued
+   * argument, which structured clone refuses. The throw used to escape `run()`
+   * after the timeout had been armed, so the learner was told their code had an
+   * infinite loop while the worker sat there having never been given any work.
+   */
+  test("a function-valued argument falls back to inline, not a phantom timeout", async () => {
+    const fake = fakeWorker();
+    const workerBroken = { current: false };
+    const req: RunRequest = {
+      source: `function debounce(fn, ms) { return function () { return fn() + ms; }; }`,
+      functionName: "debounce",
+      cases: [{ args: [() => 40, 2] }],
+      // Shorter than this test takes to finish: if the timer were armed for a
+      // run that never started, the fatal would win the race.
+      timeoutMs: 1,
+    };
+
+    const outcome = await executeRun(req, { spawn: fake.spawn, workerBroken });
+    expect(outcome.kind).toBe("graded");
+    if (outcome.kind !== "graded") return;
+    expect(outcome.runner).toBe("inline");
+    expect(outcome.raw[0].threw).toBeNull();
+    expect((outcome.raw[0].value as () => number)()).toBe(42);
+    // The worker was released rather than left running, and the failure latched.
+    expect(fake.releases).toBe(1);
+    expect(workerBroken.current).toBe(true);
+
+    // Long enough for the (never-armed) timer to have fired, then run again:
+    // the latch means no second worker is even spawned.
+    await new Promise((r) => setTimeout(r, 20));
+    const again = await executeRun(req, { spawn: fake.spawn, workerBroken });
+    expect(again.kind).toBe("graded");
+    expect(fake.spawns).toBe(1);
+  });
+
+  test("a worker that never answers still times out", async () => {
+    const fake = fakeWorker(true);
+    const outcome = await executeRun(request({ timeoutMs: 10 }), {
+      spawn: fake.spawn,
+    });
+    expect(outcome.kind).toBe("fatal");
+    if (outcome.kind !== "fatal") return;
+    expect(outcome.message).toContain("did not finish within");
+    expect(fake.releases).toBe(1);
+  });
+
+  test("an environment with no worker at all falls through to inline", async () => {
+    const workerBroken = { current: false };
+    const outcome = await executeRun(request(), {
+      workerBroken,
+      spawn: () => {
+        throw new Error("blob workers are blocked here");
+      },
+    });
+    expect(outcome.kind).toBe("graded");
+    if (outcome.kind !== "graded") return;
+    expect(outcome.runner).toBe("inline");
+    expect(workerBroken.current).toBe(true);
+  });
+});
+
+/**
+ * Every component that binds a bare key shares one answer to "is the learner
+ * typing?" — three hand-rolled copies of it used to disagree about `<select>`
+ * and contentEditable, so digits 1–4 were stolen out of a `<select>` in
+ * `SelfGrade` but not in `ChoiceGroup`.
+ */
+describe("keyboard-shortcut guards", () => {
+  function withFocus<T>(el: unknown, fn: () => T): T {
+    const previous = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = { activeElement: el };
+    try {
+      return fn();
+    } finally {
+      (globalThis as { document?: unknown }).document = previous;
+    }
+  }
+
+  test("every field a learner types into suppresses bare-key shortcuts", () => {
+    for (const tagName of ["INPUT", "TEXTAREA", "SELECT"]) {
+      expect(withFocus({ tagName }, typingInAField)).toBe(true);
+    }
+    expect(
+      withFocus({ tagName: "DIV", isContentEditable: true }, typingInAField),
+    ).toBe(true);
+  });
+
+  test("ordinary elements do not", () => {
+    expect(withFocus({ tagName: "BUTTON" }, typingInAField)).toBe(false);
+    expect(
+      withFocus({ tagName: "DIV", isContentEditable: false }, typingInAField),
+    ).toBe(false);
+    expect(withFocus(null, typingInAField)).toBe(false);
+  });
+
+  test("only RevealPanel's extra guard cares about a focused button", () => {
+    expect(withFocus({ tagName: "BUTTON" }, focusOnButton)).toBe(true);
+    expect(withFocus({ tagName: "INPUT" }, focusOnButton)).toBe(false);
   });
 });

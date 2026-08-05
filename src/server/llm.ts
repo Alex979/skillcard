@@ -13,7 +13,7 @@ import {
   type LanguageModelUsage,
   type ModelMessage,
 } from "ai";
-import { noopTrace, usageDetails, type TraceSpan } from "./telemetry";
+import { noopTrace, normalizeUsage, usageDetails, type TraceSpan } from "./telemetry";
 
 /**
  * Model policy and Anthropic client for the `llm` and `grade` host services
@@ -213,6 +213,13 @@ export function hitTokenCap(
  * provider hands its own object back under `raw`; when a future version stops
  * doing that, the snake_case keys are rebuilt from the normalized counts so the
  * payload never silently changes shape.
+ *
+ * The counts come from {@link normalizeUsage} — the same normalizer the
+ * Langfuse observation for this call uses. The wire event and the trace are
+ * written from one usage object on adjacent lines, and they used to disagree
+ * about it: this path reported `inputTokens` (cache *inclusive*) where the
+ * trace reported the uncached remainder, so the same request measured two
+ * different sizes depending on where you read it.
  */
 export function wireUsage(
   usage: LanguageModelUsage | undefined,
@@ -220,12 +227,10 @@ export function wireUsage(
   if (!usage) return null;
   if (usage.raw && typeof usage.raw === "object") return usage.raw;
 
-  const details = usage.inputTokenDetails;
-  const cacheRead = details?.cacheReadTokens ?? 0;
-  const cacheWrite = details?.cacheWriteTokens ?? 0;
+  const { input, output, cacheRead, cacheWrite } = normalizeUsage(usage);
   return {
-    input_tokens: details?.noCacheTokens ?? usage.inputTokens ?? 0,
-    output_tokens: usage.outputTokens ?? 0,
+    input_tokens: input,
+    output_tokens: output,
     cache_read_input_tokens: cacheRead,
     cache_creation_input_tokens: cacheWrite,
   };

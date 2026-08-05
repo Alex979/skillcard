@@ -3,7 +3,7 @@ import type { Outcome, QueueItem, QueueMode } from "../shared/types";
 import { postReview } from "./api";
 import { CardFrame } from "./CardFrame";
 import { readCardTheme } from "./theme";
-import { randomSeed, uid } from "./uid";
+import { randomSeed, uid } from "../shared/uid";
 
 interface Props {
   title: string;
@@ -93,6 +93,24 @@ export function ReviewSession({ title, items, mode = "review", onExit }: Props) 
 
   const onError = useCallback((message: string) => setError(message), []);
 
+  /**
+   * Why this card cannot be rendered at all, if it cannot.
+   *
+   * `/api/queue` sets `error` on any item whose body failed to load, and an item
+   * without a body always carries one. Without this the queue served a card with
+   * no `html`/`js`, the frame rendered nothing, and — in review mode, which has
+   * no Back/Skip — the session dead-ended there.
+   */
+  const bodyProblem = useMemo(() => {
+    if (!card) return null;
+    if (card.error && card.error.trim().length > 0) return card.error;
+    const hasBody = card.meta.format === "react" ? !!card.js : !!card.html;
+    if (!hasBody) {
+      return "The server did not send a body for this card, so there is nothing to render.";
+    }
+    return null;
+  }, [card]);
+
   if (!card) {
     return (
       <div className="flex flex-1 items-center justify-center">
@@ -155,18 +173,31 @@ export function ReviewSession({ title, items, mode = "review", onExit }: Props) 
         </div>
       )}
 
-      <CardFrame
-        key={`${index}:${card.id}`}
-        meta={card.meta}
-        // Exactly one of these is populated, by `card.meta.format`.
-        html={card.html}
-        js={card.js}
-        sessionId={sessionId}
-        seed={seed}
-        theme={theme}
-        onComplete={onComplete}
-        onError={onError}
-      />
+      {bodyProblem ? (
+        // A card that cannot render must still be escapable — including in
+        // review mode, where there is otherwise no way past a card but through
+        // it.
+        <div className="flex min-h-[420px] w-full flex-1 flex-col items-center justify-center gap-3 rounded-card border border-card-border bg-card-bg p-6 text-center sm:min-h-[520px]">
+          <strong className="text-[15px]">This card could not be loaded</strong>
+          <p className="max-w-md text-[13px] text-muted">{bodyProblem}</p>
+          <button className="btn btn-sm" onClick={advance}>
+            Skip card →
+          </button>
+        </div>
+      ) : (
+        <CardFrame
+          key={`${index}:${card.id}`}
+          meta={card.meta}
+          // Exactly one of these is populated, by `card.meta.format`.
+          html={card.html}
+          js={card.js}
+          sessionId={sessionId}
+          seed={seed}
+          theme={theme}
+          onComplete={onComplete}
+          onError={onError}
+        />
+      )}
 
       {/* Free-roam navigation (SPEC §5). Review mode deliberately has none: the
           card has to be completed to move on. */}

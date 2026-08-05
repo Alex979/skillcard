@@ -244,6 +244,3 @@ export const KIT_MANIFEST: KitEntry[] = [
       "The PRNG behind `useCard().rand` — only needed for a second independent stream.",
   },
 ];
-
-/** Every name the manifest documents, for the drift guard in `kit.test.tsx`. */
-export const KIT_MANIFEST_NAMES: string[] = KIT_MANIFEST.map((e) => e.name);

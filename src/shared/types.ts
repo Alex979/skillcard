@@ -77,16 +77,24 @@ export interface DeckSummary {
 
 /**
  * A queued card plus its body. Exactly one of `html` / `js` is populated,
- * chosen by `format` (which mirrors `meta.format` — the two never disagree,
- * and `meta.format` is the one the renderer reads).
+ * selected by `meta.format` — which is also the field the renderer reads.
+ *
+ * **Body/error contract.** An item that carries no body MUST carry a non-empty
+ * `error`, and an item with `error` set may omit its body. A bodyless item with
+ * no `error` would mount as an empty frame that never signals ready and never
+ * reports a failure, leaving the learner with no banner and no way past the
+ * card — so the server never emits one.
  */
 export interface QueueItem extends CardSummary {
-  /** Mirrors `meta.format`; absent means `"html"`. */
-  format?: CardFormat;
   /** `format: "html"` — the complete card document, delivered via `srcdoc`. */
   html?: string;
   /** `format: "react"` — the compiled `card.js`, injected into the host shell. */
   js?: string;
+  /**
+   * Why this card has no body — a compile failure, a missing file. Present
+   * exactly when the body is missing; the host shows it instead of the card.
+   */
+  error?: string;
 }
 
 /**
@@ -252,13 +260,12 @@ export interface GenerateRequest {
 /**
  * `POST /api/generate/fix` — re-run only the implementation stage.
  *
- * `source` is the `card.tsx` being repaired; `html` is the legacy equivalent,
- * still accepted so an older preview can be fixed. Exactly one is needed.
+ * `source` is the `card.tsx` being repaired. Generation only ever produces
+ * react cards, so that is the only body a fix can be asked for.
  */
 export interface FixRequest {
   brief: CardBrief;
-  source?: string;
-  html?: string;
+  source: string;
   complaint: string;
 }
 
@@ -272,10 +279,8 @@ export interface KeepRequest {
   deckId: string;
   brief: CardBrief;
   meta: CardMeta;
-  /** `format: "react"` — the `card.tsx` to compile and save. */
-  source?: string;
-  /** `format: "html"` — a legacy complete document. */
-  html?: string;
+  /** The `card.tsx` to compile and save — the only body a card is kept as. */
+  source: string;
   userPrompt: string;
 }
 
@@ -299,17 +304,13 @@ export interface StageEvent {
 export interface GenerateResult {
   brief: CardBrief;
   meta: CardMeta;
-  /** `format: "html"` cards; `""` for react cards. */
-  html: string;
   model: string;
   /** Non-fatal notes, e.g. "repaired one failed check automatically". */
   warnings: string[];
-  /** Mirrors `meta.format`; absent means `"html"`. */
-  format?: CardFormat;
-  /** `format: "react"` — the model-authored `card.tsx`. */
-  source?: string;
-  /** `format: "react"` — the compiled `card.js` the preview renders. */
-  js?: string;
+  /** The model-authored `card.tsx`. */
+  source: string;
+  /** The compiled `card.js` the preview renders. */
+  js: string;
 }
 
 /** One card's fate in a deck build. */

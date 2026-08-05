@@ -8,7 +8,7 @@
  * repair attempt on a complaint the model cannot act on.
  */
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   buildAndCheckCard,
@@ -18,9 +18,10 @@ import {
   metaFromBrief,
   viewComponentTool,
 } from "./generate";
+import { wireUsage } from "./llm";
 import { PATHS } from "./paths";
 import { renderComponentCatalogue, viewKitSource } from "./prompts";
-import type { TraceSpan } from "./telemetry";
+import { usageDetails, type TraceSpan } from "./telemetry";
 import { KIT_MANIFEST } from "../kit/manifest";
 import * as kit from "../kit/index";
 import type { CardBrief, CardGenerator, CardMeta } from "../shared/types";
@@ -39,6 +40,12 @@ export default function Card() {
     </CardShell>
   );
 }`;
+
+/** The same card with every trace of `complete` removed. */
+const NEVER_COMPLETES = CARD.replace(
+  "const { complete } = useCard();",
+  "useCard();",
+).replace('complete({ grade: "good" })', "setSeen(true)");
 
 describe("extractCardSource", () => {
   test("a bare module is returned untouched", () => {
@@ -88,6 +95,98 @@ describe("extractCardSource", () => {
     expect(extractCardSource("")).toBe("");
     expect(extractCardSource("   \n\n  ")).toBe("");
   });
+
+  /* --- the ways a naive fence match returns the wrong module ---------- */
+
+  /** A card that teaches markdown: it carries fences of its own. */
+  const FENCE_CARD = `import { useState } from "react";
+import { CardShell, Button, useCard } from "@skillcard/kit";
+
+const HINT = "wrap the answer in \`\`\`js fences";
+
+const SYSTEM = \`Reply with a fenced block:
+\\\`\\\`\\\`js
+answer();
+\\\`\\\`\\\`\`;
+
+export default function Card() {
+  const { complete } = useCard();
+  const [seen, setSeen] = useState(false);
+  return (
+    <CardShell title={HINT}>
+      <pre>{SYSTEM}</pre>
+      <Button onClick={() => (seen ? complete({ grade: "good" }) : setSeen(true))}>
+        {seen ? "Continue" : "Show"}
+      </Button>
+    </CardShell>
+  );
+}`;
+
+  test("a fence embedded in the card's own strings does not truncate it", () => {
+    // The old non-greedy `/```[\s\S]*?```/` closed on the ``` inside HINT and
+    // handed back a fragment that still began with `import`.
+    const extracted = extractCardSource("```tsx\n" + FENCE_CARD + "\n```");
+    expect(extracted).toBe(FENCE_CARD);
+    expect(extracted).toContain("export default function Card()");
+  });
+
+  test("the card wins over a longer illustrative snippet that follows it", () => {
+    const alternative = [
+      "function withReducer(state, action) {",
+      ...Array.from({ length: 40 }, (_, i) => `  // step ${i} of a much longer sketch`),
+      "  return state;",
+      "}",
+    ].join("\n");
+    const reply =
+      "The card:\n\n```tsx\n" +
+      CARD +
+      "\n```\n\nIf you would rather use a reducer:\n\n```tsx\n" +
+      alternative +
+      "\n```\n";
+    // Longest-block-wins used to save the alternative in the card's place.
+    expect(alternative.length).toBeGreaterThan(CARD.length);
+    expect(extractCardSource(reply)).toBe(CARD);
+  });
+
+  test("with two real candidates the last complete one wins", () => {
+    const first = 'import { useCard } from "@skillcard/kit";\nexport default function A() { return null; }';
+    const reply = "```tsx\n" + first + "\n```\n\nActually, better:\n\n```tsx\n" + CARD + "\n```";
+    expect(extractCardSource(reply)).toBe(CARD);
+  });
+
+  test("four backticks wrapping three unwrap to the module", () => {
+    const reply = "````md\n```tsx\n" + CARD + "\n```\n````";
+    expect(extractCardSource(reply)).toBe(CARD);
+  });
+
+  test("a closing fence must be at line start and long enough", () => {
+    // An indented ``` inside a template literal is not a closing fence.
+    const inner = 'const md = `\n    ```\n    code\n    ```\n`;\n' + CARD;
+    expect(extractCardSource("```tsx\n" + inner + "\n```")).toBe(inner);
+  });
+
+  test("a module whose first line is not in MODULE_START survives a fence", () => {
+    const declared = `declare const __DEV__: boolean;\n${CARD}`;
+    expect(extractCardSource("```tsx\n" + declared + "\n```")).toBe(declared);
+    expect(extractCardSource(`Here you go:\n\n${declared}`)).toBe(declared);
+  });
+
+  test("a decorated first line is not sliced away", () => {
+    const decorated = `@observer\nclass Store {}\n\n${CARD}`;
+    expect(extractCardSource(`Sure:\n\n${decorated}`)).toBe(decorated);
+  });
+
+  test("a reply with no module at all is empty, not prose", () => {
+    expect(extractCardSource("I can't build that card, sorry.")).toBe("");
+    expect(extractCardSource("```text\nnot a module\n```")).toBe("");
+  });
+
+  test("a preamble that is itself code raises instead of truncating", () => {
+    const reply =
+      "I'll start with the shell:\n\n    return <CardShell title=\"Q\" />;\n\n" +
+      `Now the whole card:\n\n${CARD}`;
+    expect(() => extractCardSource(reply)).toThrow(/card\.tsx/);
+  });
 });
 
 describe("checkReactSource", () => {
@@ -109,8 +208,7 @@ describe("checkReactSource", () => {
   });
 
   test("a card that never completes is reported", () => {
-    const source = CARD.replace("complete({ grade: \"good\" })", "setSeen(true)");
-    const problems = checkReactSource(source);
+    const problems = checkReactSource(NEVER_COMPLETES);
     expect(problems).toHaveLength(1);
     expect(problems[0]).toContain("complete()");
   });
@@ -126,6 +224,168 @@ describe("checkReactSource", () => {
 
   test("both failures are reported together", () => {
     expect(checkReactSource("const x = 1;\n")).toHaveLength(2);
+  });
+
+  /* --- complete: reference forms pass, comments and strings do not ---- */
+
+  test("passing complete by reference counts", () => {
+    const source = `import { SelfGrade, useCard } from "@skillcard/kit";
+
+export default function Card() {
+  const { complete } = useCard();
+  return <SelfGrade onGrade={complete} />;
+}`;
+    expect(checkReactSource(source)).toEqual([]);
+  });
+
+  test("a renamed destructure counts", () => {
+    const source = `import { useCard } from "@skillcard/kit";
+
+export default function Card() {
+  const { complete: finish } = useCard();
+  return <button onClick={() => finish({ grade: "good" })}>Done</button>;
+}`;
+    expect(checkReactSource(source)).toEqual([]);
+  });
+
+  test("a card that reaches complete through the hook object counts", () => {
+    const source = `import { useCard } from "@skillcard/kit";
+
+export default function Card() {
+  const card = useCard();
+  return <button onClick={() => card.complete({ grade: "good" })}>Done</button>;
+}`;
+    expect(checkReactSource(source)).toEqual([]);
+  });
+
+  test("complete() only in a comment is not a call", () => {
+    const source = `export default function Card() {
+  // TODO: call complete({ grade: "good" }) once the answer is graded
+  /* complete() goes here */
+  return <div>soon</div>;
+}`;
+    expect(checkReactSource(source)).toEqual([
+      expect.stringContaining("complete()"),
+    ]);
+  });
+
+  test("complete() only inside a string is not a call", () => {
+    const source = `export default function Card() {
+  const LESSON = "every card ends by calling complete({ grade })";
+  const SAMPLE = \`function done() { return complete(); }\`;
+  return <pre>{LESSON}{SAMPLE}</pre>;
+}`;
+    expect(checkReactSource(source)).toEqual([
+      expect.stringContaining("complete()"),
+    ]);
+  });
+
+  test("an apostrophe in JSX text does not blind the check", () => {
+    const source = `import { useCard } from "@skillcard/kit";
+
+export default function Card() {
+  const { complete } = useCard();
+  return (
+    <div>
+      <p>Don't stop until you're done — it's the last one.</p>
+      <button onClick={() => complete({ grade: "good" })}>Done</button>
+    </div>
+  );
+}`;
+    expect(checkReactSource(source)).toEqual([]);
+  });
+
+  test("a card that truly never references complete is reported once", () => {
+    const source = `export default function Card() {
+  return <div>Just a picture.</div>;
+}`;
+    expect(checkReactSource(source)).toEqual([
+      expect.stringContaining("complete()"),
+    ]);
+  });
+
+  /* --- self-containment, matching the html checks --------------------- */
+
+  const selfContained = (body: string) =>
+    checkReactSource(
+      `import { useCard } from "@skillcard/kit";\n\nexport default function Card() {\n` +
+        `  const { complete } = useCard();\n${body}\n}`,
+    );
+
+  test("a remote image is an external reference", () => {
+    const problems = selfContained(
+      '  return <img src="https://cdn.example.com/cat.png" onClick={complete} />;',
+    );
+    expect(problems).toContain(
+      'external reference "https://cdn.example.com/cat.png" — cards must be self-contained',
+    );
+  });
+
+  test("a protocol-relative URL is an external reference", () => {
+    expect(selfContained('  const cdn = "//cdn.example.com/a.js";\n  return <b onClick={complete}>{cdn}</b>;'))
+      .toEqual([
+        expect.stringContaining("external reference"),
+      ]);
+  });
+
+  test("fetch is rejected, and so are the other network APIs", () => {
+    expect(
+      selfContained("  fetch(endpoint).then(complete);"),
+    ).toEqual([expect.stringContaining("fetch()")]);
+    expect(
+      selfContained("  const s = new WebSocket(endpoint);\n  s.onopen = complete;"),
+    ).toEqual([expect.stringContaining("WebSocket")]);
+    expect(
+      selfContained("  navigator.sendBeacon(endpoint, answers);\n  complete();"),
+    ).toEqual([expect.stringContaining("sendBeacon")]);
+  });
+
+  test("an off-origin CSS url() and @import use the html wording", () => {
+    const problems = selfContained(
+      '  return <div style={{ background: "url(https://cdn.example.com/bg.png)" }} onClick={complete} />;',
+    );
+    expect(problems).toContain(
+      "a CSS url() points off-origin — embed the asset as a data: URI",
+    );
+    expect(selfContained('  const css = "@import url(https://x.example.com/a.css);";\n  return <style onClick={complete}>{css}</style>;'))
+      .toContain("@import is not available in the sandbox — inline the CSS");
+  });
+
+  test("an off-origin module import is reported", () => {
+    expect(
+      selfContained('  void import("https://esm.sh/lodash");\n  return <b onClick={complete} />;'),
+    ).toContain("a module import points off-origin — inline the code");
+  });
+
+  test("data: URIs, fragments and the SVG namespace are fine", () => {
+    expect(
+      selfContained(
+        '  return (\n    <svg xmlns="http://www.w3.org/2000/svg" onClick={complete}>\n' +
+          '      <use xlinkHref="#dot" />\n' +
+          '      <image href="data:image/png;base64,iVBORw0KGgo=" />\n' +
+          "    </svg>\n  );",
+      ),
+    ).toEqual([]);
+  });
+
+  test("a URL only mentioned in a comment is inert", () => {
+    expect(
+      selfContained(
+        "  // see https://react.dev/reference/react/useState for the rules\n" +
+          "  return <b onClick={complete}>ok</b>;",
+      ),
+    ).toEqual([]);
+  });
+
+  test("the demo deck's own cards are still self-contained", () => {
+    for (const file of readdirSync(join(PATHS.decks, "demo", "cards"))) {
+      const path = join(PATHS.decks, "demo", "cards", file, "card.tsx");
+      if (!existsSync(path)) continue;
+      expect({ file, problems: checkReactSource(readFileSync(path, "utf8")) }).toEqual({
+        file,
+        problems: [],
+      });
+    }
   });
 });
 
@@ -210,6 +470,48 @@ describe("buildAndCheckCard", () => {
   });
 });
 
+describe("token usage normalization", () => {
+  /** The AI SDK shape when the provider sent no `raw` object. */
+  const usage = {
+    inputTokens: 1000,
+    outputTokens: 50,
+    inputTokenDetails: { cacheReadTokens: 600, cacheWriteTokens: 300 },
+  };
+
+  test("the wire event and the trace agree with no noCacheTokens", () => {
+    // Both used to read the same object and report a different input count:
+    // 1000 on the wire (cache inclusive) against 100 in the trace.
+    expect(wireUsage(usage as never)).toEqual({
+      input_tokens: 100,
+      output_tokens: 50,
+      cache_read_input_tokens: 600,
+      cache_creation_input_tokens: 300,
+    });
+    expect(usageDetails(usage)).toEqual({
+      input: 100,
+      output: 50,
+      total: 150,
+      cache_read_input_tokens: 600,
+      cache_creation_input_tokens: 300,
+    });
+  });
+
+  test("noCacheTokens is used verbatim when the provider sends it", () => {
+    const exact = {
+      ...usage,
+      inputTokenDetails: { ...usage.inputTokenDetails, noCacheTokens: 120 },
+    };
+    expect(wireUsage(exact as never)).toMatchObject({ input_tokens: 120 });
+    expect(usageDetails(exact)).toMatchObject({ input: 120, total: 170 });
+  });
+
+  test("the provider's own object still goes to the card untouched", () => {
+    const raw = { input_tokens: 7, output_tokens: 3 };
+    expect(wireUsage({ ...usage, raw } as never)).toBe(raw);
+    expect(usageDetails(raw)).toEqual({ input: 7, output: 3, total: 10 });
+  });
+});
+
 describe("checkCard picks its checks by format", () => {
   const LEGACY = `<!doctype html><html><body><script>
     parent.postMessage({ type: "card:ready" }, "*");
@@ -226,6 +528,17 @@ describe("checkCard picks its checks by format", () => {
     delete legacyMeta.format;
     expect(checkCard(legacyMeta, LEGACY)).toEqual([]);
     expect(checkCard(legacyMeta, CARD).length).toBeGreaterThan(0);
+  });
+
+  test("buildAndCheckCard runs exactly checkCard's react checks", async () => {
+    // One composition point: a check added to the react branch has to show up
+    // in the path /keep and the generator actually take.
+    const source = NEVER_COMPLETES;
+    const m = meta();
+    const { problems, compiled } = await buildAndCheckCard(m, source);
+    expect(compiled).not.toBeNull();
+    expect(problems).toEqual(checkCard(m, source));
+    expect(problems).toEqual([expect.stringContaining("complete()")]);
   });
 });
 

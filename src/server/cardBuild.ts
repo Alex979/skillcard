@@ -2,10 +2,12 @@
  * Compiling react cards, and building the vendor chunks they run against.
  *
  * The card frame is `sandbox="allow-scripts"` without `allow-same-origin`, so
- * it has an opaque origin and **no network access at all**: a card cannot fetch
- * React, cannot load a module by URL, cannot even read its own `srcdoc` from
- * anywhere but the parent document. Everything therefore ships as inline script
- * text, in this order:
+ * its origin is opaque: it has no same-origin access to the host, and every
+ * relative URL resolves against nothing it can use. That is **not** a network
+ * block — the sandbox would happily let a card fetch a script off the web — so
+ * self-containment is a rule the static checks enforce (`checkSelfContained` in
+ * `generate.ts`), not a property of the frame. Everything a card needs
+ * therefore ships as inline script text, in this order:
  *
  * ```
  *   <script> core chunk  </script>   // window.__SC_MODULES + window.__SC_BOOT
@@ -94,16 +96,36 @@ export class CardCompileError extends Error {
 const VIRTUAL_DIR = "/skillcard";
 const CARD_PATH = `${VIRTUAL_DIR}/card.tsx`;
 const ENTRY_PATH = `${VIRTUAL_DIR}/entry.ts`;
-
+/** The one path-shaped import the build itself makes: entry → card. */
+const CARD_SPECIFIER = "./card.tsx";
 const SHIM_NAMESPACE = "sc-module";
 
-/** Absolute paths look like bare specifiers on Windows (`C:\…` starts with `C`). */
-const ABSOLUTE = /^(?:[A-Za-z]:[\\/]|[\\/])/;
+/**
+ * Every specifier except the build's own two edges — the virtual entry point,
+ * and that entry's `./card.tsx` import.
+ *
+ * Those two have to reach Bun's resolver, which serves them from the virtual
+ * `files` map; returning `null`/`undefined` from `onResolve` is not the same as
+ * never matching (it fails the resolution outright), and resolving them
+ * explicitly from the plugin changes how the card is transpiled — unused
+ * imports get elided before the plugin ever sees them, which would quietly stop
+ * reporting a card's disallowed imports to the repair loop. So the exemption is
+ * expressed as a filter, and every other specifier — bare *or* path-shaped —
+ * is handled below.
+ *
+ * A card that writes one of these two literals itself is harmless: both resolve
+ * to virtual files, so the worst it can do is import itself.
+ */
+const RESOLVE_FILTER = new RegExp(
+  `^(?!${[ENTRY_PATH, CARD_SPECIFIER]
+    .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("$|")}$)`,
+);
 
 function allowlistMessage(specifier: string): string {
   return (
     `card.tsx imports ${JSON.stringify(specifier)}, which is not available ` +
-    `inside a card. A card runs in a sandboxed iframe with no network access, ` +
+    `inside a card. A card runs in a sandboxed iframe and must be self-contained, ` +
     `so it may only import from: ${CARD_IMPORT_ALLOWLIST.join(", ")}. ` +
     `Everything else has to be written inline in the card itself.`
   );
@@ -125,13 +147,13 @@ function registryPlugin(
   return {
     name: "skillcard-module-registry",
     setup(build) {
-      // The filter deliberately excludes anything starting with `.`, `/` or
-      // `\`: returning `null` from onResolve is not the same as never matching
-      // (it fails the resolution outright), and the virtual entry point is an
-      // absolute path.
-      build.onResolve({ filter: /^[^./\\]/ }, (args) => {
+      // Path-shaped specifiers are handled here too, not waved through to
+      // Bun's filesystem resolver. A card that imports `./secret`,
+      // `../../README.md`, `/etc/passwd` or `C:\…` would otherwise have the
+      // file inlined into a bundle that `GET /api/cards/:id` hands straight
+      // back — an arbitrary file read from anything that can submit a card.
+      build.onResolve({ filter: RESOLVE_FILTER }, (args) => {
         if (args.namespace === SHIM_NAMESPACE) return null;
-        if (ABSOLUTE.test(args.path)) return null;
         if (resolvable.has(args.path)) seen.add(args.path);
         else disallowed.add(args.path);
         // Route it to a shim either way: the build stays quiet and the caller
