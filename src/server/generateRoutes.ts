@@ -11,8 +11,11 @@ import type {
 import type { CardRegistry } from "./decks";
 import { describeError, LlmError } from "./llm";
 import { normalizeBrief } from "./generate";
+import { noopTrace, startTrace, type TraceSpan } from "./telemetry";
 import {
   checkCard,
+  generateEffort,
+  generateMaxTokens,
   generateModelId,
   implementCard,
   MAX_DECK_CARDS,
@@ -80,6 +83,15 @@ async function readJson(c: { req: { json: () => Promise<unknown> } }) {
   }
 }
 
+/** Model policy of the moment, recorded on every generation trace. */
+function modelMetadata(): Record<string, unknown> {
+  return {
+    model: generateModelId(),
+    effort: generateEffort(),
+    maxTokens: generateMaxTokens(),
+  };
+}
+
 function generatorFor(userPrompt: string, brief: CardBrief): CardGenerator {
   return {
     userPrompt,
@@ -101,8 +113,10 @@ async function implementAndCheck(opts: {
   send?: Send;
   previousHtml?: string;
   complaint?: string;
+  trace?: TraceSpan;
 }): Promise<GenerateResult> {
   const { brief, registry, send } = opts;
+  const trace = opts.trace ?? noopTrace;
   const warnings: string[] = [];
 
   if (send) await stage(send, { stage: "implementation", status: "start" });
@@ -111,11 +125,15 @@ async function implementAndCheck(opts: {
     registry,
     previousHtml: opts.previousHtml,
     complaint: opts.complaint,
+    trace,
   });
   if (send) await stage(send, { stage: "implementation", status: "done" });
 
   if (send) await stage(send, { stage: "checks", status: "start" });
   const meta = metaFromBrief(brief, generatorFor(opts.userPrompt, brief));
+  const checks = trace.child("static-checks", {
+    input: { htmlChars: html.length, archetype: brief.archetype },
+  });
   let problems = checkCard(meta, html);
 
   if (problems.length > 0) {
@@ -130,17 +148,25 @@ async function implementAndCheck(opts: {
         "The card failed these automated checks. Fix every one of them and " +
         "change nothing else:\n- " +
         problems.join("\n- "),
+      trace,
     });
     problems = checkCard(meta, html);
   }
 
   if (problems.length > 0) {
-    throw new LlmError(
+    const failure = new LlmError(
       422,
       "checks_failed",
       `The generated card still fails validation after one repair attempt: ${problems.join("; ")}`,
     );
+    checks.fail(failure);
+    checks.end({ output: { passed: false, problems, warnings } });
+    throw failure;
   }
+
+  checks.end({
+    output: { passed: true, problems: [], warnings, repaired: warnings.length > 0 },
+  });
 
   if (send) await stage(send, { stage: "checks", status: "done" });
   return { brief, meta, html, model: generateModelId(), warnings };
@@ -169,10 +195,14 @@ export function createGenerateApi(registry: CardRegistry) {
 
     return streamSSE(c, async (sse) => {
       const send = sender((frame) => sse.writeSSE(frame));
+      const trace = startTrace("generate-card", {
+        input: { deckId, prompt: userPrompt },
+        metadata: modelMetadata(),
+      });
       try {
         await withHeartbeat(send, async () => {
           await stage(send, { stage: "brief", status: "start" });
-          const brief = await writeBrief({ userPrompt, deckId, registry });
+          const brief = await writeBrief({ userPrompt, deckId, registry, trace });
           await stage(send, { stage: "brief", status: "done", detail: brief.title });
           await send("brief", { brief });
 
@@ -181,11 +211,22 @@ export function createGenerateApi(registry: CardRegistry) {
             registry,
             userPrompt,
             send,
+            trace,
           });
           await send("result", result);
+          trace.end({
+            output: {
+              title: result.meta.title,
+              archetype: result.meta.archetype,
+              htmlChars: result.html.length,
+              warnings: result.warnings,
+            },
+          });
         });
       } catch (err) {
         const { code, message } = describeError(err);
+        trace.fail(err);
+        trace.end({ output: { error: code, message } });
         await send("error", { error: code, message });
       }
     });
@@ -215,6 +256,10 @@ export function createGenerateApi(registry: CardRegistry) {
 
     return streamSSE(c, async (sse) => {
       const send = sender((frame) => sse.writeSSE(frame));
+      const trace = startTrace("fix-card", {
+        input: { title: brief.title, complaint, previousHtmlChars: previousHtml.length },
+        metadata: modelMetadata(),
+      });
       try {
         await withHeartbeat(send, async () => {
           await send("brief", { brief });
@@ -225,11 +270,17 @@ export function createGenerateApi(registry: CardRegistry) {
             send,
             previousHtml,
             complaint,
+            trace,
           });
           await send("result", result);
+          trace.end({
+            output: { htmlChars: result.html.length, warnings: result.warnings },
+          });
         });
       } catch (err) {
         const { code, message } = describeError(err);
+        trace.fail(err);
+        trace.end({ output: { error: code, message } });
         await send("error", { error: code, message });
       }
     });
@@ -311,10 +362,18 @@ export function createGenerateApi(registry: CardRegistry) {
 
     return streamSSE(c, async (sse) => {
       const send = sender((frame) => sse.writeSSE(frame));
+      const trace = startTrace("generate-deck", {
+        input: { prompt: userPrompt, deckId: requestedDeckId ?? null },
+        metadata: modelMetadata(),
+      });
       try {
         await withHeartbeat(send, async () => {
           await stage(send, { stage: "brief", status: "start" });
-          const plan = await planDeck({ userPrompt, deckId: requestedDeckId });
+          const plan = await planDeck({
+            userPrompt,
+            deckId: requestedDeckId,
+            trace,
+          });
           await stage(send, {
             stage: "brief",
             status: "done",
@@ -326,11 +385,17 @@ export function createGenerateApi(registry: CardRegistry) {
 
           await mapPool(plan.cards, 3, async (brief, index) => {
             await send("card", { index, title: brief.title, status: "start" });
+            // One span per card, so a ten-card build reads as ten branches
+            // rather than ten interleaved generations.
+            const cardSpan = trace.child(`card ${index + 1}: ${brief.title}`, {
+              input: { brief },
+            });
             try {
               const built = await implementAndCheck({
                 brief,
                 registry,
                 userPrompt,
+                trace: cardSpan,
               });
               const saved = saveCard({
                 deckId: plan.deckId,
@@ -344,6 +409,7 @@ export function createGenerateApi(registry: CardRegistry) {
                 cardId: saved.cardId,
               };
               results.push(done);
+              cardSpan.end({ output: done });
               await send("card", done);
             } catch (err) {
               const { message } = describeError(err);
@@ -354,21 +420,27 @@ export function createGenerateApi(registry: CardRegistry) {
                 error: message,
               };
               results.push(failed);
+              cardSpan.fail(err);
+              cardSpan.end({ output: failed });
               await send("card", failed);
             }
           });
 
           registry.refresh();
           results.sort((a, b) => a.index - b.index);
-          await send("done", {
+          const summary = {
             deckId: plan.deckId,
             saved: results.filter((r) => r.status === "ok").length,
             failed: results.filter((r) => r.status === "failed").length,
             results,
-          });
+          };
+          await send("done", summary);
+          trace.end({ output: summary });
         });
       } catch (err) {
         const { code, message } = describeError(err);
+        trace.fail(err);
+        trace.end({ output: { error: code, message } });
         await send("error", { error: code, message });
       }
     });

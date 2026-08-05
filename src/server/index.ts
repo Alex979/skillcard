@@ -6,6 +6,7 @@ import { openDb } from "./db";
 import { CardRegistry } from "./decks";
 import { createApi } from "./routes";
 import { HOSTNAME, IS_PROD, PATHS, PORT } from "./paths";
+import { initTelemetry } from "./telemetry";
 
 /** Loopback plus every non-internal IPv4 address, for a useful startup log. */
 function listenUrls(port: number): string[] {
@@ -20,6 +21,10 @@ function listenUrls(port: number): string[] {
   }
   return urls;
 }
+
+// Tracing is opt-in (LANGFUSE_* keys). Awaited here so the first request is
+// already instrumented; a failure to start leaves it off and boots anyway.
+await initTelemetry();
 
 const db = openDb();
 const registry = new CardRegistry(db);

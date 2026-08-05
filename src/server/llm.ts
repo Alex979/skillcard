@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
+import { noopTrace, usageDetails, type TraceSpan } from "./telemetry";
 
 /**
  * Model policy and Anthropic client for the `llm` and `grade` host services
@@ -228,26 +229,47 @@ export async function gradeAnswer(opts: {
   enrich: boolean;
   answer: string;
   title?: string;
+  trace?: TraceSpan;
 }): Promise<GradeResult> {
   const anthropic = getClient();
-
-  const response = await anthropic.messages.create({
+  const system = gradingSystemPrompt(opts.rubric, opts.enrich, opts.title);
+  const generation = (opts.trace ?? noopTrace).generation("grade-answer", {
     model: modelId(),
-    max_tokens: capMaxTokens(DEFAULT_MAX_TOKENS),
-    system: gradingSystemPrompt(opts.rubric, opts.enrich, opts.title),
-    output_config: { format: { type: "json_schema", schema: GRADE_SCHEMA } },
-    messages: [
-      {
-        role: "user",
-        content: `The learner's answer:\n\n<answer>\n${opts.answer}\n</answer>`,
-      },
-    ],
+    input: { system, answer: opts.answer },
+    modelParameters: { maxTokens: capMaxTokens(DEFAULT_MAX_TOKENS) },
+    metadata: { enrich: opts.enrich, title: opts.title },
   });
+
+  let response: Anthropic.Message;
+  try {
+    response = await anthropic.messages.create({
+      model: modelId(),
+      max_tokens: capMaxTokens(DEFAULT_MAX_TOKENS),
+      system,
+      output_config: { format: { type: "json_schema", schema: GRADE_SCHEMA } },
+      messages: [
+        {
+          role: "user",
+          content: `The learner's answer:\n\n<answer>\n${opts.answer}\n</answer>`,
+        },
+      ],
+    });
+  } catch (err) {
+    generation.fail(err);
+    generation.end();
+    throw err;
+  }
 
   const text = response.content
     .filter((block): block is Anthropic.TextBlock => block.type === "text")
     .map((block) => block.text)
     .join("");
+
+  generation.end({
+    output: text,
+    usageDetails: usageDetails(response.usage),
+    metadata: { stopReason: response.stop_reason },
+  });
 
   let parsed: unknown;
   try {

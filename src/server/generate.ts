@@ -13,6 +13,7 @@ import { PATHS } from "./paths";
 import { getClient, LlmError } from "./llm";
 import { loadPrompt } from "./prompts";
 import { validateMeta, type CardRegistry } from "./decks";
+import { noopTrace, usageDetails, type TraceSpan } from "./telemetry";
 
 /**
  * The two-stage generation pipeline (SPEC §6):
@@ -264,24 +265,45 @@ async function askForJson<T>(opts: {
   prompt: string;
   schema: Record<string, unknown>;
   what: string;
+  /** Observation name for this planning call, e.g. `brief-writer`. */
+  name: string;
+  trace?: TraceSpan;
 }): Promise<T> {
   const model = generateModelId();
-  const response = await sendWithParamFallbacks(model, (knobs) =>
-    getClient().messages.create({
-      model,
-      max_tokens: PLAN_MAX_TOKENS,
-      // `format` carries the constrained schema and is never optional here;
-      // only `effort` is dropped when a model refuses it.
-      output_config: {
-        ...(knobs.effort ? { effort: generateEffort() } : {}),
-        format: { type: "json_schema", schema: opts.schema },
-      },
-      ...(knobs.thinking ? { thinking: { type: "disabled" as const } } : {}),
-      messages: [{ role: "user", content: opts.prompt }],
-    }),
-  );
+  const generation = (opts.trace ?? noopTrace).generation(opts.name, {
+    model,
+    input: opts.prompt,
+    modelParameters: { maxTokens: PLAN_MAX_TOKENS, effort: generateEffort() },
+  });
+
+  let response: Anthropic.Message;
+  try {
+    response = await sendWithParamFallbacks(model, (knobs) =>
+      getClient().messages.create({
+        model,
+        max_tokens: PLAN_MAX_TOKENS,
+        // `format` carries the constrained schema and is never optional here;
+        // only `effort` is dropped when a model refuses it.
+        output_config: {
+          ...(knobs.effort ? { effort: generateEffort() } : {}),
+          format: { type: "json_schema", schema: opts.schema },
+        },
+        ...(knobs.thinking ? { thinking: { type: "disabled" as const } } : {}),
+        messages: [{ role: "user", content: opts.prompt }],
+      }),
+    );
+  } catch (err) {
+    generation.fail(err);
+    generation.end();
+    throw err;
+  }
 
   const text = textOf(response);
+  generation.end({
+    output: text,
+    usageDetails: usageDetails(response.usage),
+    metadata: { stopReason: response.stop_reason },
+  });
   try {
     return JSON.parse(text) as T;
   } catch {
@@ -370,6 +392,7 @@ export async function writeBrief(opts: {
   userPrompt: string;
   deckId: string;
   registry: CardRegistry;
+  trace?: TraceSpan;
 }): Promise<CardBrief> {
   const prompt = loadPrompt("brief-writer", {
     userPrompt: opts.userPrompt,
@@ -380,6 +403,8 @@ export async function writeBrief(opts: {
     prompt,
     schema: BRIEF_SCHEMA,
     what: "brief writer",
+    name: "brief-writer",
+    trace: opts.trace,
   });
   return normalizeBrief(raw);
 }
@@ -391,6 +416,7 @@ export async function writeBrief(opts: {
 export async function planDeck(opts: {
   userPrompt: string;
   deckId?: string;
+  trace?: TraceSpan;
 }): Promise<DeckPlan> {
   const prompt = loadPrompt("deck-orchestrator", {
     userPrompt: opts.userPrompt,
@@ -403,6 +429,8 @@ export async function planDeck(opts: {
     prompt,
     schema: DECK_PLAN_SCHEMA,
     what: "deck orchestrator",
+    name: "deck-orchestrator",
+    trace: opts.trace,
   });
 
   const cards = Array.isArray(raw.cards) ? raw.cards : [];
@@ -497,6 +525,7 @@ export async function implementCard(opts: {
   registry: CardRegistry;
   previousHtml?: string;
   complaint?: string;
+  trace?: TraceSpan;
 }): Promise<string> {
   const example = exampleFor(opts.registry, opts.brief.archetype);
   const prompt = loadPrompt("card-generator", {
@@ -508,23 +537,53 @@ export async function implementCard(opts: {
   });
 
   const model = generateModelId();
-  const response = await sendWithParamFallbacks(model, (knobs) =>
-    // Streamed, then reassembled: the SDK refuses a non-streaming request whose
-    // `max_tokens` could run past its long-request threshold, and a card at
-    // full budget on a thinking model is exactly that. `finalMessage()` hands
-    // back the same Message the non-streaming call would have returned.
-    getClient()
-      .messages.stream({
-        model,
-        max_tokens: implementationMaxTokens(),
-        ...(knobs.effort ? { output_config: { effort: generateEffort() } } : {}),
-        ...(knobs.thinking ? { thinking: { type: "disabled" as const } } : {}),
-        messages: [{ role: "user", content: prompt }],
-      })
-      .finalMessage(),
+  const generation = (opts.trace ?? noopTrace).generation(
+    opts.previousHtml ? "card-fix" : "card-implementation",
+    {
+      model,
+      input: prompt,
+      modelParameters: {
+        maxTokens: implementationMaxTokens(),
+        effort: generateEffort(),
+      },
+      metadata: {
+        archetype: opts.brief.archetype,
+        exampleArchetype: example.archetype,
+        ...(opts.complaint ? { complaint: opts.complaint } : {}),
+      },
+    },
   );
 
+  let response: Anthropic.Message;
+  try {
+    response = await sendWithParamFallbacks(model, (knobs) =>
+      // Streamed, then reassembled: the SDK refuses a non-streaming request
+      // whose `max_tokens` could run past its long-request threshold, and a
+      // card at full budget on a thinking model is exactly that.
+      // `finalMessage()` hands back the same Message the non-streaming call
+      // would have returned.
+      getClient()
+        .messages.stream({
+          model,
+          max_tokens: implementationMaxTokens(),
+          ...(knobs.effort ? { output_config: { effort: generateEffort() } } : {}),
+          ...(knobs.thinking ? { thinking: { type: "disabled" as const } } : {}),
+          messages: [{ role: "user", content: prompt }],
+        })
+        .finalMessage(),
+    );
+  } catch (err) {
+    generation.fail(err);
+    generation.end();
+    throw err;
+  }
+
   const html = extractHtml(textOf(response));
+  generation.end({
+    output: html || textOf(response),
+    usageDetails: usageDetails(response.usage),
+    metadata: { stopReason: response.stop_reason, htmlChars: html.length },
+  });
   if (response.stop_reason === "max_tokens") {
     throw new LlmError(
       502,

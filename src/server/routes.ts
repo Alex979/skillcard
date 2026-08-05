@@ -23,6 +23,7 @@ import {
   parseLlmBody,
 } from "./llm";
 import { createGenerateApi } from "./generateRoutes";
+import { noopTrace, startTrace, usageDetails } from "./telemetry";
 
 function summarize(
   db: Database,
@@ -67,6 +68,8 @@ export function createApi(db: Database, registry: CardRegistry) {
    */
   api.post("/llm", async (c) => {
     let stream;
+    let trace = noopTrace;
+    let generation = noopTrace;
     try {
       let raw: unknown;
       try {
@@ -75,6 +78,28 @@ export function createApi(db: Database, registry: CardRegistry) {
         throw new LlmError(400, "bad_request", "invalid JSON body");
       }
       const body = parseLlmBody(raw);
+
+      // `requestId` / `cardId` are the card's own correlation keys. The bridge
+      // does not have to send them and the proxy does not require them — they
+      // are read opportunistically so a trace can be tied back to a card.
+      const hints = (raw ?? {}) as { requestId?: unknown; cardId?: unknown };
+      trace = startTrace("llm-proxy", {
+        input: body.messages,
+        metadata: {
+          model: modelId(),
+          maxTokens: body.maxTokens,
+          ...(typeof hints.requestId === "string"
+            ? { requestId: hints.requestId }
+            : {}),
+          ...(typeof hints.cardId === "string" ? { cardId: hints.cardId } : {}),
+        },
+      });
+      generation = trace.generation("llm-stream", {
+        model: modelId(),
+        input: { system: body.system, messages: body.messages },
+        modelParameters: { maxTokens: body.maxTokens },
+      });
+
       stream = await getClient().messages.create({
         model: modelId(),
         max_tokens: body.maxTokens,
@@ -84,22 +109,33 @@ export function createApi(db: Database, registry: CardRegistry) {
       });
     } catch (err) {
       const { status, code, message } = describeError(err);
+      generation.fail(err);
+      generation.end();
+      trace.fail(err);
+      trace.end({ output: { error: code, message } });
       return c.json({ error: code, message }, status as 400);
     }
 
     return streamSSE(c, async (sse) => {
+      // Reassembled from the deltas for the trace only — the bytes going to the
+      // card are still forwarded chunk by chunk, untouched.
+      let text = "";
       try {
         let stopReason: string | null = null;
         let usage: unknown = null;
+        let inputTokens = 0;
         for await (const event of stream) {
           if (
             event.type === "content_block_delta" &&
             event.delta.type === "text_delta"
           ) {
+            text += event.delta.text;
             await sse.writeSSE({
               event: "chunk",
               data: JSON.stringify({ text: event.delta.text }),
             });
+          } else if (event.type === "message_start") {
+            inputTokens = event.message.usage?.input_tokens ?? 0;
           } else if (event.type === "message_delta") {
             stopReason = event.delta.stop_reason ?? stopReason;
             usage = event.usage ?? usage;
@@ -109,8 +145,22 @@ export function createApi(db: Database, registry: CardRegistry) {
           event: "done",
           data: JSON.stringify({ model: modelId(), stopReason, usage }),
         });
+
+        // `message_start` carries the input tokens, `message_delta` the output
+        // ones; neither event has both.
+        const merged = { input_tokens: inputTokens, ...(usage as object) };
+        generation.end({
+          output: text,
+          usageDetails: usageDetails(merged),
+          metadata: { stopReason },
+        });
+        trace.end({ output: { chars: text.length, stopReason } });
       } catch (err) {
         const { code, message } = describeError(err);
+        generation.fail(err);
+        generation.end({ output: text });
+        trace.fail(err);
+        trace.end({ output: { error: code, message } });
         await sse.writeSSE({
           event: "error",
           data: JSON.stringify({ error: code, message }),
@@ -129,6 +179,7 @@ export function createApi(db: Database, registry: CardRegistry) {
    * prose. `grading.enrich` adds "say what the answer missed" to the prompt.
    */
   api.post("/grade", async (c) => {
+    let trace = noopTrace;
     try {
       let raw: unknown;
       try {
@@ -164,16 +215,29 @@ export function createApi(db: Database, registry: CardRegistry) {
         );
       }
 
+      trace = startTrace("grade", {
+        input: { cardId: card.id, answerChars: answer.length },
+        metadata: {
+          model: modelId(),
+          archetype: card.meta.archetype,
+          enrich: card.meta.grading?.enrich === true,
+        },
+      });
+
       const result = await gradeAnswer({
         rubric,
         enrich: card.meta.grading?.enrich === true,
         answer,
         title: card.meta.title,
+        trace,
       });
 
+      trace.end({ output: { verdict: result.verdict, feedback: result.feedback } });
       return c.json({ ...result, cardId: card.id, model: modelId() });
     } catch (err) {
       const { status, code, message } = describeError(err);
+      trace.fail(err);
+      trace.end({ output: { error: code, message } });
       return c.json({ error: code, message }, status as 400);
     }
   });
