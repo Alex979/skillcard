@@ -251,7 +251,9 @@ function errorMessage(err: unknown): string {
  * nested object makes that a JSON traversal in every query. Reserved keys are
  * written after the spread, so metadata can never shadow `input`/`output`/usage.
  */
-function toAttributes(attributes: TraceAttributes = {}): Record<string, unknown> {
+export function toAttributes(
+  attributes: TraceAttributes = {},
+): Record<string, unknown> {
   const out: Record<string, unknown> = { ...attributes.metadata };
 
   if (attributes.input !== undefined) out.input = clip(attributes.input);
@@ -267,16 +269,24 @@ function toAttributes(attributes: TraceAttributes = {}): Record<string, unknown>
     if (params.effort !== undefined) out.effort = params.effort;
   }
 
+  // Token counts go out under a private prefix, **never** `gen_ai.usage.*`.
+  //
+  // Logfire aggregates `gen_ai.usage.*` over a span's whole subtree. Every model
+  // call now has an `invoke_agent` span from `@ai-sdk/otel` nested directly
+  // inside the observation that wraps it, and that span already reports the same
+  // call's usage — so spelling these `gen_ai.usage.*` here made the parent count
+  // the same tokens twice and report exactly double the cost.
+  //
+  // The counts stay on the span because they are the app's *normalized* view
+  // (see {@link normalizeUsage}) and the same numbers a card sees on `/api/llm`'s
+  // `done` event, which makes this the place the two can be checked against each
+  // other. They are debugging detail, not the billing record: `@ai-sdk/otel` is
+  // authoritative for tokens and cost, and it reports more than this shape can
+  // carry (per-step splits, reasoning tokens, both cache counts).
   const usage = attributes.usageDetails;
   if (usage) {
-    if (usage.input !== undefined) out["gen_ai.usage.input_tokens"] = usage.input;
-    if (usage.output !== undefined) out["gen_ai.usage.output_tokens"] = usage.output;
-    if (usage.cache_read_input_tokens !== undefined) {
-      out["gen_ai.usage.cache_read.input_tokens"] = usage.cache_read_input_tokens;
-    }
-    if (usage.cache_creation_input_tokens !== undefined) {
-      out["gen_ai.usage.cache_creation.input_tokens"] =
-        usage.cache_creation_input_tokens;
+    for (const [key, value] of Object.entries(usage)) {
+      out[`skillcard.usage.${key}`] = value;
     }
   }
 
@@ -288,22 +298,24 @@ function toAttributes(attributes: TraceAttributes = {}): Record<string, unknown>
 
 /** Wrap a live OpenTelemetry span in the {@link TraceSpan} surface. */
 function wrap(span: Span): TraceSpan {
-  const start = (
-    name: string,
-    attributes: TraceAttributes | undefined,
-    isGeneration: boolean,
-  ): TraceSpan => {
+  /**
+   * `child` and `generation` build the same span. They stay separate on the
+   * interface because the call sites mean different things by them, but a
+   * generation is deliberately *not* tagged `gen_ai.operation.name`: it wraps a
+   * model call, it is not one. The `chat` span `@ai-sdk/otel` creates inside it
+   * is the real call, and claiming the operation here too makes the backend
+   * render this span as a second LLM call reporting no tokens.
+   */
+  const start = (name: string, attributes?: TraceAttributes): TraceSpan => {
     const current = impl;
     if (!current) return NOOP;
 
     let child: TraceSpan = NOOP;
     safe(() => {
-      const attrs = toAttributes(attributes);
-      // Marks the span as a model call for Logfire's LLM view, matching what
-      // `@ai-sdk/otel` sets on the spans that will nest inside it.
-      if (isGeneration) attrs["gen_ai.operation.name"] = "chat";
       // Rule 3: the parent is an argument, never the ambient context.
-      child = wrap(current.api.startSpan(name, attrs, { parentSpan: span }));
+      child = wrap(
+        current.api.startSpan(name, toAttributes(attributes), { parentSpan: span }),
+      );
     });
     return child;
   };
@@ -315,8 +327,8 @@ function wrap(span: Span): TraceSpan {
   };
 
   return {
-    child: (name, attributes) => start(name, attributes, false),
-    generation: (name, attributes) => start(name, attributes, true),
+    child: start,
+    generation: start,
     update: (attributes) => safe(() => setAttributes(attributes)),
     fail: (err) =>
       safe(() => {
