@@ -40,6 +40,7 @@ function recorder(into: Observed[]): TraceSpan {
         child: () => self,
         generation: () => self,
         update: () => {},
+        activate: (fn) => fn(),
         fail: (err) => {
           entry.error = err instanceof Error ? err.message : String(err);
         },
@@ -56,6 +57,7 @@ function recorder(into: Observed[]): TraceSpan {
     update: () => {},
     fail: () => {},
     end: () => {},
+    activate: (fn) => fn(),
   };
   return span;
 }

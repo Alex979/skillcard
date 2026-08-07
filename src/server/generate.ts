@@ -30,6 +30,7 @@ import {
   hitTokenCap,
   LlmError,
   stopReasonOf,
+  type AnthropicCallOptions,
 } from "./llm";
 import { loadPrompt, renderComponentCatalogue, viewKitSource } from "./prompts";
 import { validateMeta, type CardRegistry, type IndexedCard } from "./decks";
@@ -127,18 +128,41 @@ export function supportsEffort(model: string = generateModelId()): boolean {
   return !/^claude-haiku/i.test(model);
 }
 
+export const THINKING_MODES = ["summarized", "omitted", "disabled"] as const;
+export type ThinkingMode = (typeof THINKING_MODES)[number];
+
 /**
- * The `thinking` parameter is **never sent** by default — every model runs its
- * native default (adaptive on Opus and Sonnet, always-on for Fable, off for
- * Haiku), which is what keeps the same code working across tiers.
+ * What the model does with its reasoning, and whether anyone gets to see it.
  *
- * `SKILLCARD_GENERATE_THINKING=disabled` is the escape hatch that forces
- * `{ type: "disabled" }` back on, for a model where reasoning is eating the
- * output budget and effort alone cannot fix it. Any other value (including
- * `default` and unset) omits the parameter.
+ * Thinking itself is not the question — on the Opus and Sonnet tiers it is
+ * adaptive and on by default, and it is billed as output tokens either way.
+ * What `display` controls is whether the reasoning comes *back*: the API
+ * defaults to `"omitted"`, which returns thinking blocks with empty text. That
+ * default is why reasoning never appeared in a trace no matter how the tracing
+ * was wired — there was nothing in the response to record.
+ *
+ * `summarized` is the default here because the tool loop in
+ * {@link implementCard} is the one place where "what was the model thinking
+ * between step 2 and step 3" is the whole question. It is a summary, not raw
+ * chain-of-thought, and it changes neither token counts nor cost.
+ *
+ * `SKILLCARD_GENERATE_THINKING` overrides: `omitted` keeps thinking on but
+ * hidden (the old behaviour), `disabled` turns it off entirely for a model where
+ * reasoning is eating the output budget and effort alone cannot fix it.
  */
-export function disablesThinking(): boolean {
-  return process.env.SKILLCARD_GENERATE_THINKING?.trim().toLowerCase() === "disabled";
+export function thinkingMode(): ThinkingMode {
+  const raw = process.env.SKILLCARD_GENERATE_THINKING?.trim().toLowerCase();
+  return THINKING_MODES.includes(raw as ThinkingMode)
+    ? (raw as ThinkingMode)
+    : "summarized";
+}
+
+/** {@link thinkingMode} as the provider's `thinking` parameter. */
+function thinkingOption(): AnthropicCallOptions["thinking"] {
+  const mode = thinkingMode();
+  return mode === "disabled"
+    ? { type: "disabled" }
+    : { type: "adaptive", display: mode };
 }
 
 /** A 400 naming a parameter this model will not accept. */
@@ -158,14 +182,14 @@ interface Knobs {
 
 /**
  * The provider options for a call, given which knobs survived. `effort` becomes
- * `output_config.effort` on the wire; `thinking` is only ever sent as
- * `{ type: "disabled" }`, and only when {@link disablesThinking} asks for it —
- * omitting the parameter is what lets every tier run its native default.
+ * `output_config.effort` on the wire; `thinking` carries {@link thinkingMode}.
+ * Dropping the `thinking` knob falls back to omitting the parameter entirely,
+ * which is what lets a tier that rejects it run its native default.
  */
 function knobOptions(knobs: Knobs) {
   return anthropicProviderOptions({
     ...(knobs.effort ? { effort: generateEffort() } : {}),
-    ...(knobs.thinking ? { thinking: { type: "disabled" as const } } : {}),
+    ...(knobs.thinking ? { thinking: thinkingOption() } : {}),
   });
 }
 
@@ -181,7 +205,7 @@ async function sendWithParamFallbacks<T>(
   model: string,
   send: (knobs: Knobs) => Promise<T>,
 ): Promise<T> {
-  let knobs: Knobs = { effort: supportsEffort(model), thinking: disablesThinking() };
+  let knobs: Knobs = { effort: supportsEffort(model), thinking: true };
   for (;;) {
     try {
       return await send(knobs);
@@ -196,9 +220,10 @@ async function sendWithParamFallbacks<T>(
       }
       if (knobs.thinking && rejects(err, /thinking/i)) {
         console.warn(
-          `[skillcard] ${model} rejected thinking:{type:"disabled"} — retrying ` +
-            `with the model's default. Unset SKILLCARD_GENERATE_THINKING to skip ` +
-            `this round trip. (${(err as Error).message})`,
+          `[skillcard] ${model} rejected the thinking parameter — retrying with ` +
+            `the model's default (reasoning will not appear in traces). Set ` +
+            `SKILLCARD_GENERATE_THINKING=omitted to skip this round trip. ` +
+            `(${(err as Error).message})`,
         );
         knobs = { ...knobs, thinking: false };
         continue;
@@ -405,18 +430,23 @@ async function askForJson<T>(opts: {
   let truncated: boolean;
   let usage: LanguageModelUsage | undefined;
   try {
-    const response = await sendWithParamFallbacks(model, (knobs) =>
-      generateText({
-        model: getModel(model),
-        maxOutputTokens: PLAN_MAX_TOKENS,
-        // The constrained schema rides on `output_config.format` and is never
-        // optional here; only `effort` is dropped when a model refuses it.
-        output: Output.object({
-          schema: jsonSchema<T>(opts.schema as unknown as JSONSchema7),
+    // `activate` is what makes the AI SDK's own spans (`invoke_agent`, `chat`)
+    // land under this observation instead of as detached roots — see
+    // {@link TraceSpan.activate}.
+    const response = await generation.activate(() =>
+      sendWithParamFallbacks(model, (knobs) =>
+        generateText({
+          model: getModel(model),
+          maxOutputTokens: PLAN_MAX_TOKENS,
+          // The constrained schema rides on `output_config.format` and is never
+          // optional here; only `effort` is dropped when a model refuses it.
+          output: Output.object({
+            schema: jsonSchema<T>(opts.schema as unknown as JSONSchema7),
+          }),
+          messages: [{ role: "user", content: opts.prompt }],
+          providerOptions: knobOptions(knobs),
         }),
-        messages: [{ role: "user", content: opts.prompt }],
-        providerOptions: knobOptions(knobs),
-      }),
+      ),
     );
     text = response.text;
     stopReason = stopReasonOf(response.finishReason, response.rawFinishReason);
@@ -941,20 +971,26 @@ export async function implementCard(opts: {
 
   let response: ModelReply;
   try {
-    response = await sendWithParamFallbacks(model, (knobs) =>
-      // Streamed, then reassembled: a card at full budget on a thinking model
-      // is a long-running request, and those must be streamed. Nothing is
-      // forwarded to the client — the caller wants the whole document.
-      collectStream({
-        model: getModel(model),
-        maxOutputTokens: implementationMaxTokens(),
-        messages: [{ role: "user", content: prompt }],
-        providerOptions: knobOptions(knobs),
-        tools,
-        // Without a stop condition the SDK would answer the first tool call and
-        // stop; with it the model can look things up and then write the card.
-        stopWhen: stepCountIs(MAX_IMPLEMENTATION_STEPS),
-      }),
+    // `activate` covers the whole call, stream consumption included, so the AI
+    // SDK's per-step `chat` spans and per-lookup `execute_tool` spans nest under
+    // this observation — that tree *is* the reason for the port.
+    response = await generation.activate(() =>
+      sendWithParamFallbacks(model, (knobs) =>
+        // Streamed, then reassembled: a card at full budget on a thinking model
+        // is a long-running request, and those must be streamed. Nothing is
+        // forwarded to the client — the caller wants the whole document.
+        collectStream({
+          model: getModel(model),
+          maxOutputTokens: implementationMaxTokens(),
+          messages: [{ role: "user", content: prompt }],
+          providerOptions: knobOptions(knobs),
+          tools,
+          // Without a stop condition the SDK would answer the first tool call
+          // and stop; with it the model can look things up and then write the
+          // card.
+          stopWhen: stepCountIs(MAX_IMPLEMENTATION_STEPS),
+        }),
+      ),
     );
   } catch (err) {
     generation.fail(err);

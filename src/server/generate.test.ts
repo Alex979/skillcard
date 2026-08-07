@@ -665,6 +665,7 @@ describe("viewComponentTool", () => {
       update: () => {},
       fail: () => {},
       end: () => {},
+      activate: (fn) => fn(),
     };
     return { span, children };
   }

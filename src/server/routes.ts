@@ -199,12 +199,16 @@ export function createApi(db: Database, registry: CardRegistry) {
         modelParameters: { maxTokens: body.maxTokens },
       });
 
-      primed = await primeStream({
-        model: getModel(),
-        maxOutputTokens: body.maxTokens,
-        ...(body.system ? { instructions: body.system } : {}),
-        messages: toModelMessages(body.messages),
-      });
+      // Opens the ambient OTel context just long enough for the AI SDK to
+      // create its own spans under this observation; see TraceSpan.activate.
+      primed = await generation.activate(() =>
+        primeStream({
+          model: getModel(),
+          maxOutputTokens: body.maxTokens,
+          ...(body.system ? { instructions: body.system } : {}),
+          messages: toModelMessages(body.messages),
+        }),
+      );
     } catch (err) {
       const { status, code, message } = describeError(err);
       generation.fail(err);

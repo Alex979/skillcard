@@ -26,6 +26,12 @@ import { noopTrace, normalizeUsage, usageDetails, type TraceSpan } from "./telem
  * The wire shape is unchanged — the Anthropic provider still sends
  * `output_config.{effort,format}` and omits `thinking` unless it is explicitly
  * configured — but the call surface is now provider-agnostic.
+ *
+ * The services here deliberately send no `thinking` parameter. Their budget is
+ * 1024 tokens against a rubric; the generation pipeline is where reasoning is
+ * worth seeing, and it has the retry machinery to survive a model that rejects
+ * the parameter (`sendWithParamFallbacks` in `./generate`). This path does not,
+ * so it stays on each model's native default.
  */
 
 /** Server-chosen model. Cards never get to pick. */
@@ -100,7 +106,9 @@ export function getModel(id: string = modelId()): LanguageModel {
  */
 export type AnthropicCallOptions = {
   effort?: "low" | "medium" | "high" | "xhigh" | "max";
-  thinking?: { type: "disabled" };
+  thinking?:
+    | { type: "disabled" }
+    | { type: "adaptive"; display?: "omitted" | "summarized" };
 };
 
 /** `providerOptions` for a call, or `undefined` when no knob is in play. */
@@ -407,18 +415,22 @@ export async function gradeAnswer(opts: {
   let stopReason: string | null;
   let usage: LanguageModelUsage | undefined;
   try {
-    const response = await generateText({
-      model,
-      maxOutputTokens: capMaxTokens(DEFAULT_MAX_TOKENS),
-      instructions: system,
-      output: GRADE_OUTPUT,
-      messages: [
-        {
-          role: "user",
-          content: `The learner's answer:\n\n<answer>\n${opts.answer}\n</answer>`,
-        },
-      ],
-    });
+    // Opens the ambient OTel context so the AI SDK's own spans nest under this
+    // observation rather than becoming detached roots; see TraceSpan.activate.
+    const response = await generation.activate(() =>
+      generateText({
+        model,
+        maxOutputTokens: capMaxTokens(DEFAULT_MAX_TOKENS),
+        instructions: system,
+        output: GRADE_OUTPUT,
+        messages: [
+          {
+            role: "user",
+            content: `The learner's answer:\n\n<answer>\n${opts.answer}\n</answer>`,
+          },
+        ],
+      }),
+    );
     text = response.text;
     stopReason = stopReasonOf(response.finishReason, response.rawFinishReason);
     usage = response.usage;
