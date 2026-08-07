@@ -108,11 +108,7 @@ async function cardBody(
 /** How many cards the queue compiles at a time. */
 const QUEUE_BUILD_CONCURRENCY = 4;
 
-function summarize(
-  db: Database,
-  card: IndexedCard,
-  now: Date,
-): CardSummary {
+function summarize(db: Database, card: IndexedCard, now: Date): CardSummary {
   const state = getState(db, card.id);
   return {
     id: card.id,
@@ -122,6 +118,26 @@ function summarize(
     lastReviewAt: state?.last_review_at ?? null,
     due: isDue(card.meta, state, now),
   };
+}
+
+/**
+ * When the earliest card that is *not* due yet comes due, ISO — the shelf's
+ * "nothing due until tomorrow" marginalia. Pure arithmetic over the state
+ * already read for the card summaries: no extra queries, so it is free.
+ */
+function nextDue(cards: CardSummary[]): string | undefined {
+  let soonest: number | undefined;
+  let iso: string | undefined;
+  for (const card of cards) {
+    if (card.due || !card.dueAt || card.meta.scheduling === "adhoc") continue;
+    const at = new Date(card.dueAt).getTime();
+    if (Number.isNaN(at)) continue;
+    if (soonest === undefined || at < soonest) {
+      soonest = at;
+      iso = card.dueAt;
+    }
+  }
+  return iso;
 }
 
 export function createApi(db: Database, registry: CardRegistry) {
@@ -281,7 +297,11 @@ export function createApi(db: Database, registry: CardRegistry) {
 
       const body = (raw ?? {}) as { cardId?: unknown; answer?: unknown };
       if (typeof body.cardId !== "string" || body.cardId.length === 0) {
-        throw new LlmError(400, "bad_request", "cardId must be a non-empty string");
+        throw new LlmError(
+          400,
+          "bad_request",
+          "cardId must be a non-empty string",
+        );
       }
       if (typeof body.answer !== "string") {
         throw new LlmError(400, "bad_request", "answer must be a string");
@@ -291,11 +311,16 @@ export function createApi(db: Database, registry: CardRegistry) {
         throw new LlmError(400, "bad_request", "answer must not be empty");
       }
       if (answer.length > 20000) {
-        throw new LlmError(413, "answer_too_large", "answer exceeds 20000 characters");
+        throw new LlmError(
+          413,
+          "answer_too_large",
+          "answer exceeds 20000 characters",
+        );
       }
 
       const card = registry.get(body.cardId);
-      if (!card) throw new LlmError(404, "not_found", `unknown card "${body.cardId}"`);
+      if (!card)
+        throw new LlmError(404, "not_found", `unknown card "${body.cardId}"`);
 
       const rubric = card.meta.grading?.rubric;
       if (typeof rubric !== "string" || rubric.trim().length === 0) {
@@ -323,7 +348,9 @@ export function createApi(db: Database, registry: CardRegistry) {
         trace,
       });
 
-      trace.end({ output: { verdict: result.verdict, feedback: result.feedback } });
+      trace.end({
+        output: { verdict: result.verdict, feedback: result.feedback },
+      });
       return c.json({ ...result, cardId: card.id, model: modelId() });
     } catch (err) {
       const { status, code, message } = describeError(err);
@@ -333,21 +360,31 @@ export function createApi(db: Database, registry: CardRegistry) {
     }
   });
 
+  // Decks are ordered by the title the library actually prints, not by the
+  // directory name behind it.
   api.get("/decks", (c) => {
     const now = new Date();
-    const decks: DeckSummary[] = registry.deckIds().map((deckId) => {
-      const cards = registry
-        .all()
-        .filter((card) => card.deckId === deckId)
-        .map((card) => summarize(db, card, now))
-        .sort((a, b) => a.meta.title.localeCompare(b.meta.title));
-      return {
-        id: deckId,
-        cardCount: cards.length,
-        dueCount: cards.filter((card) => card.due).length,
-        cards,
-      };
-    });
+    const decks: DeckSummary[] = registry
+      .deckIds()
+      .map((deckId) => {
+        const cards = registry
+          .all()
+          .filter((card) => card.deckId === deckId)
+          .map((card) => summarize(db, card, now))
+          .sort((a, b) => a.meta.title.localeCompare(b.meta.title));
+        const meta = registry.deckMeta(deckId);
+        const next = nextDue(cards);
+        return {
+          id: deckId,
+          title: meta.title,
+          ...(meta.description ? { description: meta.description } : {}),
+          cardCount: cards.length,
+          dueCount: cards.filter((card) => card.due).length,
+          ...(next ? { nextDue: next } : {}),
+          cards,
+        };
+      })
+      .sort((a, b) => a.title.localeCompare(b.title));
     return c.json({ decks, errors: registry.errors });
   });
 
@@ -439,13 +476,17 @@ export function createApi(db: Database, registry: CardRegistry) {
     }
 
     const card = registry.get(body?.cardId ?? "");
-    if (!card) return c.json({ error: "not_found", message: "unknown cardId" }, 404);
+    if (!card)
+      return c.json({ error: "not_found", message: "unknown cardId" }, 404);
 
     const practice = body.practice === true;
     const grade = body.outcome?.grade;
     if (grade !== undefined && !GRADES.includes(grade)) {
       return c.json(
-        { error: "bad_request", message: `grade must be one of ${GRADES.join("|")}` },
+        {
+          error: "bad_request",
+          message: `grade must be one of ${GRADES.join("|")}`,
+        },
         400,
       );
     }
@@ -473,10 +514,13 @@ export function createApi(db: Database, registry: CardRegistry) {
         body.completedAt ?? now.toISOString(),
         grade ?? null,
         body.outcome?.detail ?? null,
-        body.outcome?.data === undefined ? null : JSON.stringify(body.outcome.data),
+        body.outcome?.data === undefined
+          ? null
+          : JSON.stringify(body.outcome.data),
         practice ? 1 : 0,
       );
-      if (!practice) applyReview(db, card.meta, grade as Grade | undefined, now);
+      if (!practice)
+        applyReview(db, card.meta, grade as Grade | undefined, now);
     })();
 
     const state = getState(db, card.id);

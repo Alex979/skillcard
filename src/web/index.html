@@ -4,6 +4,23 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Skillcard</title>
+    <script>
+      // Applied before first paint so a dark-theme reload never flashes Paper.
+      // Kept in sync with `useTheme` in src/web/theme.ts (same storage key,
+      // same attribute); light is the default and is written as an explicit
+      // attribute so the toggle always has something to read.
+      (function () {
+        try {
+          var saved = localStorage.getItem("skillcard-theme");
+          document.documentElement.setAttribute(
+            "data-theme",
+            saved === "dark" ? "dark" : "light",
+          );
+        } catch (e) {
+          document.documentElement.setAttribute("data-theme", "light");
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

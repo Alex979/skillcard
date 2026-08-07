@@ -9,6 +9,7 @@ import type {
   StageEvent,
 } from "../shared/types";
 import type { CardRegistry } from "./decks";
+import { writeDeckMeta } from "./decks";
 import { describeError, LlmError } from "./llm";
 import { normalizeBrief } from "./generate";
 import { mapPool } from "./pool";
@@ -41,7 +42,9 @@ import {
 type Send = (event: string, data: unknown) => Promise<void>;
 
 /** Serialized writer: concurrent deck workers must not interleave SSE frames. */
-function sender(write: (frame: { event: string; data: string }) => Promise<void>): Send {
+function sender(
+  write: (frame: { event: string; data: string }) => Promise<void>,
+): Send {
   let queue: Promise<void> = Promise.resolve();
   return (event, data) => {
     queue = queue.then(() => write({ event, data: JSON.stringify(data) }));
@@ -68,7 +71,11 @@ async function withHeartbeat<T>(send: Send, run: () => Promise<T>): Promise<T> {
 
 function asString(value: unknown, field: string, max = 8000): string {
   if (typeof value !== "string" || value.trim().length === 0) {
-    throw new LlmError(400, "bad_request", `${field} must be a non-empty string`);
+    throw new LlmError(
+      400,
+      "bad_request",
+      `${field} must be a non-empty string`,
+    );
   }
   if (value.length > max) {
     throw new LlmError(413, "too_large", `${field} exceeds ${max} characters`);
@@ -91,6 +98,64 @@ function modelMetadata(): Record<string, unknown> {
     effort: generateEffort(),
     maxTokens: generateMaxTokens(),
   };
+}
+
+/** Words whose trailing period ends a word, not a sentence. */
+const ABBREVIATIONS = new Set([
+  "e.g",
+  "i.e",
+  "etc",
+  "vs",
+  "cf",
+  "al",
+  "approx",
+  "dr",
+  "mr",
+  "mrs",
+  "ms",
+  "prof",
+  "sr",
+  "jr",
+  "st",
+  "fig",
+  "no",
+  "vol",
+  "ch",
+]);
+
+/** Whether the `.`/`!`/`?` at `at` is a real sentence boundary. */
+function endsSentence(text: string, at: number): boolean {
+  if (text[at] !== ".") return true;
+  const word = text.slice(0, at).match(/[A-Za-z.]+$/)?.[0] ?? "";
+  // A lone letter is an initial ("J. Knuth"), not a one-letter sentence.
+  if (word.length <= 1) return false;
+  return !ABBREVIATIONS.has(word.toLowerCase().replace(/^\.+/, ""));
+}
+
+/**
+ * The deck's one-line description, taken from the orchestrator's rationale.
+ *
+ * The rationale is two or three sentences on how the deck is structured; the
+ * library shows a single line of marginalia under a title, so only the first
+ * sentence is kept — and only if it is short enough to read as a subtitle
+ * rather than a paragraph.
+ *
+ * The cut is abbreviation-aware because the model writes like a person: a plain
+ * "up to the first period" rule turns "Cards 1-3 cover vectors, e.g. dot
+ * products." into "Cards 1-3 cover vectors, e.g.", and `deck.json` is written
+ * once and never rewritten, so that truncation would be permanent.
+ */
+export function deckDescription(rationale: string): string | undefined {
+  const text = rationale.trim();
+  let line = text;
+  for (const match of text.matchAll(/[.!?](?=\s|$)/g)) {
+    if (endsSentence(text, match.index)) {
+      line = text.slice(0, match.index + 1);
+      break;
+    }
+  }
+  line = line.trim();
+  return line.length > 0 && line.length <= 200 ? line : undefined;
 }
 
 function generatorFor(userPrompt: string, brief: CardBrief): CardGenerator {
@@ -225,8 +290,17 @@ export function createGenerateApi(registry: CardRegistry) {
       try {
         await withHeartbeat(send, async () => {
           await stage(send, { stage: "brief", status: "start" });
-          const brief = await writeBrief({ userPrompt, deckId, registry, trace });
-          await stage(send, { stage: "brief", status: "done", detail: brief.title });
+          const brief = await writeBrief({
+            userPrompt,
+            deckId,
+            registry,
+            trace,
+          });
+          await stage(send, {
+            stage: "brief",
+            status: "done",
+            detail: brief.title,
+          });
           await send("brief", { brief });
 
           const result = await implementAndCheck({
@@ -302,7 +376,10 @@ export function createGenerateApi(registry: CardRegistry) {
           });
           await send("result", result);
           trace.end({
-            output: { sourceChars: result.source.length, warnings: result.warnings },
+            output: {
+              sourceChars: result.source.length,
+              warnings: result.warnings,
+            },
           });
         });
       } catch (err) {
@@ -466,6 +543,17 @@ export function createGenerateApi(registry: CardRegistry) {
               await send("card", failed);
             }
           });
+
+          // Name the deck on disk, once it demonstrably *is* one. `deck.json`
+          // is what the library reads its title from, and it is never written
+          // over an existing file — a title edited by hand outranks this.
+          if (results.some((r) => r.status === "ok")) {
+            const description = deckDescription(plan.rationale);
+            writeDeckMeta(registry.decksDir, plan.deckId, {
+              title: plan.deckTitle,
+              ...(description ? { description } : {}),
+            });
+          }
 
           registry.refresh();
           results.sort((a, b) => a.index - b.index);

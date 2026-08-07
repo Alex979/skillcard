@@ -54,6 +54,8 @@ decks/<deck-id>/cards/<card-id>/          # format: "html" (or absent) — legac
 
 **Only `decks/demo` is committed.** `decks/*` is otherwise gitignored: a user's decks are local data, not repository content.
 
+**Deck metadata** lives in an optional `decks/<deck-id>/deck.json` — `{ "title": string, "description"?: string }`, hand-editable and read fresh per request. A deck without one is shown under a humanized form of its directory slug. Deck generation (§6, journey 2) writes it from the orchestrator's plan; nothing ever overwrites an existing one.
+
 ### 2.1 `meta.json` schema
 
 ```jsonc
@@ -114,7 +116,7 @@ The build resolves every one of those specifiers to a registry the host publishe
 
 ### 3.1 Sandbox
 
-Cards render in an `<iframe sandbox="allow-scripts">` — **without** `allow-same-origin`. The card runs in an opaque origin: no cookies, no host storage, no same-origin fetch. Its only channel to the world is `postMessage` with the host. Card HTML is delivered via `srcdoc`. Cards must be self-contained; network access from inside the sandbox is not part of the contract.
+Cards render in an `<iframe sandbox="allow-scripts">` — **without** `allow-same-origin`. The card runs in an opaque origin: no cookies, no host storage, no same-origin fetch. Its only channel to the world is `postMessage` with the host. Card HTML is delivered via `srcdoc`. Cards must be self-contained; network access from inside the sandbox is not part of the contract. The one host-provided exception: the kit's base stylesheet references the app's self-hosted webfonts by absolute path (`/fonts/*`, served with `Access-Control-Allow-Origin: *` so the opaque origin may consume them). Fonts are progressive enhancement — `font-display: swap` plus system fallbacks in every stack, so a card never blocks or breaks on them.
 
 Both formats reach that frame the same way, and the sandbox is identical for both. An `html` card's own document is handed to `srcdoc` unchanged. A `react` card has no document of its own: the host assembles one around the compiled bundle from locally-served vendor chunks (`GET /api/card-runtime?chunk=core|three`) — `core` is React + ReactDOM + `@skillcard/kit` (~170 KB), and `three` (~720 KB) is injected only when `meta.libs` asks for it, so cards that do not draw pay nothing for it. Every script is inline text and the ordering is load-bearing: the chunks publish the module registry and the boot entry point, the card's bundle reads the registry as it evaluates, and only then is the card mounted. The chunks are fetched by the **host**, once per page — the frame cannot fetch them, which is the whole reason they are inlined.
 
@@ -167,11 +169,20 @@ interface Outcome {
 | Message | Payload | Purpose |
 |---|---|---|
 | `host:init` | `{ sessionId, seed, theme, meta }` | Session start. `seed` drives randomization; `theme` is a CSS-variable map |
+| `host:theme` | `{ theme }` | The palette again, because it changed. Sent whenever the host flips Paper ↔ Lamplight under a mounted card |
 | `host:llm:chunk` | `{ requestId, text }` | Streaming LLM output |
 | `host:llm:done` | `{ requestId }` | LLM call finished |
 | `host:llm:error` | `{ requestId, message }` | LLM call failed (incl. rate limit) |
 | `host:grade:result` | `{ requestId, verdict, feedback }` | Grading result: `verdict: "right" \| "close" \| "wrong"`, `feedback: string` |
 | `host:grade:error` | `{ requestId, message }` | Grading call failed, or the card is not permitted to use the service |
+
+`host:theme` is the only host→card message that is not a reply. The `--sc-*` map in
+`host:init` is a snapshot, and the user may flip the theme with a card open — so the
+host watches `data-theme` on its own `<html>` and re-sends the whole map on every
+change. Applying it is a straight overwrite of the same custom properties (the kit
+runtime does this for react cards), and it is **additive**: a card that only handles
+`host:init` keeps the palette it was born with, exactly as before. Unknown message
+types must be ignored in both directions, which is what makes that true.
 
 Both services are gated by `meta.json`: `card:llm` requires `llm.enabled`, `card:grade`
 requires `grading.rubric`. A card that asks for a service it was not granted gets the
@@ -206,7 +217,7 @@ The library a `format: "react"` card is written against — the only import besi
 - **Hooks** — `useCard()` (the card's handle on the host: `meta`, `seed`, a seeded `rand()`, `complete` / `progress` / `error`, and flags for which services were granted), `useLlm()` and `useGrade()`. These are the whole of a card's connection to the host: they speak §3.3 / §3.4 on its behalf, keyed by `requestId`, with aborts and stale chunks handled.
 - **Seeded randomness** — `mulberry32`, `shuffle`, `pick`, `randInt`, all taking `useCard().rand`, so a `randomized` card replays identically from the host seed.
 - **Components** — `CardShell`, `Button`, `Feedback`, `ChoiceGroup`, `RevealPanel`, `SelfGrade`, `CodeRunner`, `FreeResponse`, `LlmStream`. Pre-built, keyboard-accessible, and the reason one card looks like the next; `CodeRunner` and `FreeResponse` carry a whole archetype's interaction each.
-- **Theming** — plain CSS over the `--sc-*` token map the host sends in `host:init`. A card never hard-codes a colour, font, or radius.
+- **Theming** — plain CSS over the `--sc-*` token map the host sends in `host:init` and refreshes with `host:theme`. A card never hard-codes a colour, font, or radius, which is what lets it follow a Paper ↔ Lamplight flip mid-session without being told which theme it is in.
 
 **The kit is a documented API, not just shared code.** Every export carries JSDoc and an entry in `src/kit/manifest.ts` — name, kind, signature, one-line summary, and the file it is defined in. That manifest is the single source for both halves of what the generator knows about the kit (§6): the one-line catalogue rendered into the prompt, and the `view_component` tool that serves an export's full source on demand. Adding an export without adding it to the manifest means the generator never learns it exists.
 
@@ -235,7 +246,7 @@ reviews    (id, card_id, session_id, started_at, completed_at, grade, detail, da
 
 | Route | Purpose |
 |---|---|
-| `GET  /api/decks` | List decks and card summaries |
+| `GET  /api/decks` | List decks (title/description from `deck.json` §2, due counts, next-due timestamp) and card summaries, ordered by title |
 | `GET  /api/queue?deck=&mode=` | Cards for a review session. `mode=review` (default) returns only due cards; `mode=practice` returns every `srs`/`interval` card in the deck, due or not |
 | `GET  /api/cards/:id` | Card meta + body: the compiled bundle for `react` cards (built on demand from `card.tsx`, served from the in-memory cache when the source is unchanged), the document for `html`. `meta.format` selects which body field is populated |
 | `GET  /api/card-runtime?chunk=` | A vendor chunk (`core` \| `three`) the host inlines into a react card's frame. Built once per boot, cached by the client for the life of the page |
@@ -245,7 +256,7 @@ reviews    (id, card_id, session_id, started_at, completed_at, grade, detail, da
 | `POST /api/generate` | SSE. Body `{ deckId, prompt }` → `stage`/`brief`/`result`/`error` events plus `ping` heartbeats. Runs the two-stage pipeline and returns a preview; saves nothing. The `result` event carries `{ source, js }` — the `card.tsx` and the bundle the preview renders |
 | `POST /api/generate/fix` | SSE. Body `{ brief, source, complaint }` → re-runs only the implementation stage from the same brief. `source` is required: generation only ever produces react cards, so there is no other body to repair |
 | `POST /api/generate/keep` | JSON. Body `{ deckId, brief, meta, source, userPrompt }` → recompiles server-side → static checks → writes `card.tsx` + `meta.json` → indexes that one card (no full rescan). 422 on check failure; creates the deck if new. The client sends **source, not the bundle**, so what lands on disk is provably what was checked |
-| `POST /api/generate/deck` | SSE. Body `{ prompt, deckId? }` → orchestrator plan (≤10 cards) → per-card build (3 concurrent), auto-saved after static checks |
+| `POST /api/generate/deck` | SSE. Body `{ prompt, deckId? }` → orchestrator plan (≤10 cards) → per-card build (3 concurrent), auto-saved after static checks. Writes `deck.json` (§2) from the plan once at least one card saves |
 | `POST /api/reindex` | Rescan `decks/` and rebuild the card index without a restart (state preserved) |
 | `POST /api/dev/reset?deck=` | Wipe `card_state` and `reviews` for one deck, returning every card to "new". Card files on disk are untouched. `deck` is required |
 

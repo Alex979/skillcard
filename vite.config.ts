@@ -1,4 +1,4 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Connect, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { resolve } from "node:path";
@@ -7,9 +7,43 @@ import { resolve } from "node:path";
 const API_PORT = Number(process.env.PORT ?? 5174);
 const WEB_PORT = Number(process.env.WEB_PORT ?? 5173);
 
+/**
+ * Let the card frame use the self-hosted fonts.
+ *
+ * Cards render in an `<iframe sandbox="allow-scripts">` — an opaque origin. An
+ * `about:srcdoc` document inherits its embedder's base URL, so the `@font-face`
+ * rules in `src/kit/runtime/styles.ts` resolve `/fonts/*.woff2` against this
+ * dev server; but font fetches are always CORS-mode and an opaque origin sends
+ * `Origin: null`, so without this header the browser discards every response
+ * and the cards silently fall back to system type. The production equivalent
+ * lives in `src/server/index.ts`.
+ *
+ * Scoped to `/fonts/` deliberately: nothing else the dev server holds should be
+ * readable cross-origin.
+ */
+const fontCors = (): Plugin => {
+  const middleware: Connect.NextHandleFunction = (req, res, next) => {
+    if (req.url?.startsWith("/fonts/")) {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+    }
+    next();
+  };
+  return {
+    name: "skillcard:font-cors",
+    // `configureServer`/`configurePreviewServer` run before Vite's own
+    // middlewares, so the header is set by the time static serving replies.
+    configureServer: (server) => {
+      server.middlewares.use(middleware);
+    },
+    configurePreviewServer: (server) => {
+      server.middlewares.use(middleware);
+    },
+  };
+};
+
 export default defineConfig(({ command }) => ({
   root: resolve(__dirname, "src/web"),
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), fontCors()],
   resolve: {
     // Mirrors the tsconfig path, so anything under src/ can import the kit by
     // its package name. The SPA itself does not — the kit ships to cards via

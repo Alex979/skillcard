@@ -2,13 +2,30 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import type { Outcome, QueueItem, QueueMode } from "../shared/types";
 import { postReview } from "./api";
 import { CardFrame } from "./CardFrame";
-import { readCardTheme } from "./theme";
+import { DeckMark } from "./DeckMark";
+import { nextDueWord } from "./deckView";
 import { randomSeed, uid } from "../shared/uid";
+
+/** Phosphor-thin proportions, 20-unit box (see `.ico`). */
+const ARROW_LEFT = "M11 5.5 6.5 10l4.5 4.5M6.6 10H15";
+const ARROW_RIGHT = "M9 5.5 13.5 10 9 14.5M13.4 10H5";
+
+function Icon({ d }: { d: string }) {
+  return (
+    <svg className="ico ico-sm" viewBox="0 0 20 20" aria-hidden="true">
+      <path d={d} />
+    </svg>
+  );
+}
 
 interface Props {
   title: string;
   items: QueueItem[];
   mode?: QueueMode;
+  /** The deck this queue came from, when it came from one — draws its mark. */
+  deckId?: string;
+  /** The deck's next due time as the library knew it when the session opened. */
+  nextDue?: string;
   onExit: () => void;
 }
 
@@ -24,13 +41,23 @@ interface Props {
  * completion that does happen is logged with `practice: true`, which leaves
  * scheduler state untouched. Cards are identical in both modes — they are never
  * told which one they are in, so the §3 contract is unaffected.
+ *
+ * The chrome is deliberately thin (docs/design.md §6.2): the masthead does not
+ * follow you in here, so a whisper header, a 2px ink progress rule and the
+ * sheet itself are the whole of it.
  */
-export function ReviewSession({ title, items, mode = "review", onExit }: Props) {
+export function ReviewSession({
+  title,
+  items,
+  mode = "review",
+  deckId,
+  nextDue,
+  onExit,
+}: Props) {
   const practice = mode === "practice";
   // NB: not crypto.randomUUID() — that throws outside a secure context, which
   // blanked the whole app when opened over plain HTTP on the LAN. See uid.ts.
   const sessionId = useMemo(() => uid("s_"), []);
-  const theme = useMemo(() => readCardTheme(), []);
   const [index, setIndex] = useState(0);
   const [startedAt, setStartedAt] = useState(() => new Date().toISOString());
   const [error, setError] = useState<string | null>(null);
@@ -112,27 +139,53 @@ export function ReviewSession({ title, items, mode = "review", onExit }: Props) 
   }, [card]);
 
   if (!card) {
+    /**
+     * The deck's own next-due time, but only while it is still true. A review
+     * session just rescheduled everything it touched, so the figure the library
+     * handed us on the way in is stale the moment anything is logged — and a
+     * confidently wrong "next due tomorrow" is worse than no line at all.
+     */
+    const when =
+      nextDue && (practice || reviewed === 0) ? nextDueWord(nextDue) : null;
+
     return (
       <div className="flex flex-1 items-center justify-center">
-        <div className="panel flex w-full max-w-sm flex-col items-center gap-3 text-center">
-          <h2 className="text-xl font-semibold">All done</h2>
-          <p className="text-muted">
-            {reviewed === 0
-              ? practice
-                ? "Nothing was completed in this practice session."
-                : "Nothing was reviewed in this session."
-              : `${reviewed} card${reviewed === 1 ? "" : "s"} ${
-                  practice ? "practiced" : "reviewed"
-                }.`}
+        <div className="panel w-full max-w-[620px] px-6 py-10 text-center sm:px-10 sm:py-12">
+          {/* The deck's own plate, drawn moss-forward: a full stop, not a
+              celebration (docs/design.md §6.3). */}
+          {deckId && (
+            <div
+              className="mark mark-moss mx-auto mb-5 h-[110px] w-[96px]"
+              aria-hidden="true"
+            >
+              <DeckMark deckId={deckId} />
+            </div>
+          )}
+          <h2 className="done-title">Session complete</h2>
+          <p className="done-meta mt-2.5">
+            {reviewed === 0 ? (
+              practice ? (
+                "Nothing was completed in this practice session."
+              ) : (
+                "Nothing was reviewed in this session."
+              )
+            ) : (
+              <>
+                <span>{reviewed}</span> card{reviewed === 1 ? "" : "s"}{" "}
+                {practice ? "practiced" : "reviewed"}
+                {when && <> · next due {when}</>}
+              </>
+            )}
           </p>
-          <div className="flex flex-wrap justify-center gap-2">
+          <div className="mt-8 flex flex-wrap justify-center gap-2">
             {practice && items.length > 0 && (
               <button className="btn" onClick={goBack}>
-                ← Back to cards
+                <Icon d={ARROW_LEFT} />
+                Back to cards
               </button>
             )}
             <button className="btn btn-primary" onClick={onExit}>
-              Back to decks
+              Back to library
             </button>
           </div>
         </div>
@@ -140,32 +193,60 @@ export function ReviewSession({ title, items, mode = "review", onExit }: Props) 
     );
   }
 
+  const done = Math.min(index, items.length);
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3">
-      <header className="flex items-center gap-3">
-        <button className="btn btn-sm btn-ghost shrink-0" onClick={onExit}>
-          ← Decks
-        </button>
+    <div className="flex min-h-0 flex-1 flex-col">
+      {/* The whisper header — the session's entire chrome. */}
+      <header className="flex items-center gap-3 pb-3">
+        <span className="flex min-w-0 flex-1 justify-start">
+          <button className="btn btn-quiet btn-sm shrink-0" onClick={onExit}>
+            <Icon d={ARROW_LEFT} />
+            Library
+          </button>
+        </span>
 
-        <div className="flex min-w-0 flex-1 flex-col leading-tight">
-          <strong className="truncate">{title}</strong>
-          <span className="truncate text-[13px] text-muted">
-            {index + 1} / {items.length} · {card.meta.title}
+        <span className="flex min-w-0 flex-[2_2_0%] flex-col items-center leading-tight">
+          <span className="flex min-w-0 max-w-full items-baseline gap-2">
+            <span className="sess-deck">{title}</span>
+            <span className="sess-count">
+              · {index + 1} of {items.length}
+            </span>
           </span>
-        </div>
+          <span className="sess-card-title hidden max-w-full sm:block">
+            {card.meta.title}
+          </span>
+        </span>
 
-        {practice && (
-          <span className="tag" title="Nothing here changes your schedule">
-            practice
-          </span>
-        )}
-        <span className="tag hidden sm:inline-block">
-          {card.meta.scheduling}
+        <span className="flex min-w-0 flex-1 justify-end">
+          {practice && (
+            <span
+              className="tag tag-ink"
+              title="Nothing here changes your schedule"
+            >
+              Practice
+            </span>
+          )}
         </span>
       </header>
 
+      {/* The 2px ink rule on the sheet's top shoulder. No numbers on it. */}
+      <div
+        className="sess-progress shrink-0"
+        role="progressbar"
+        aria-label="Session progress"
+        aria-valuemin={0}
+        aria-valuemax={items.length}
+        aria-valuenow={done}
+      >
+        <div
+          className="sess-progress-fill"
+          style={{ width: `${(done / items.length) * 100}%` }}
+        />
+      </div>
+
       {error && (
-        <div className="banner">
+        <div className="banner mt-4">
           <span className="min-w-0">{error}</span>
           <button className="btn btn-sm shrink-0" onClick={advance}>
             Skip card
@@ -177,54 +258,72 @@ export function ReviewSession({ title, items, mode = "review", onExit }: Props) 
         // A card that cannot render must still be escapable — including in
         // review mode, where there is otherwise no way past a card but through
         // it.
-        <div className="flex min-h-[420px] w-full flex-1 flex-col items-center justify-center gap-3 rounded-card border border-card-border bg-card-bg p-6 text-center sm:min-h-[520px]">
-          <strong className="text-[15px]">This card could not be loaded</strong>
-          <p className="max-w-md text-[13px] text-muted">{bodyProblem}</p>
-          <button className="btn btn-sm" onClick={advance}>
-            Skip card →
+        <div className="card-frame mt-4 flex flex-col items-center justify-center gap-3 p-8 text-center">
+          <strong className="display text-[20px] font-[560]">
+            This card could not be loaded
+          </strong>
+          <p className="max-w-md text-[13.5px] text-muted">{bodyProblem}</p>
+          <button className="btn btn-sm mt-1" onClick={advance}>
+            Skip card
+            <Icon d={ARROW_RIGHT} />
           </button>
         </div>
       ) : (
-        <CardFrame
-          key={`${index}:${card.id}`}
-          meta={card.meta}
-          // Exactly one of these is populated, by `card.meta.format`.
-          html={card.html}
-          js={card.js}
-          sessionId={sessionId}
-          seed={seed}
-          theme={theme}
-          onComplete={onComplete}
-          onError={onError}
-        />
+        <div className="card-sheet mt-4">
+          <CardFrame
+            key={`${index}:${card.id}`}
+            meta={card.meta}
+            // Exactly one of these is populated, by `card.meta.format`.
+            html={card.html}
+            js={card.js}
+            sessionId={sessionId}
+            seed={seed}
+            onComplete={onComplete}
+            onError={onError}
+          />
+        </div>
       )}
 
       {/* Free-roam navigation (SPEC §5). Review mode deliberately has none: the
           card has to be completed to move on. */}
-      <div className="flex h-8 shrink-0 items-center gap-2 text-[13px] text-muted">
+      <div
+        className={`mt-3 flex min-h-[34px] shrink-0 items-center gap-2 ${
+          practice ? "border-border border-t pt-3" : ""
+        }`}
+      >
         {practice && (
           <>
             <button
-              className="btn btn-sm"
+              className="btn btn-quiet btn-sm"
               disabled={index === 0}
               onClick={goBack}
               title="Previous card"
             >
-              ← Back
+              <Icon d={ARROW_LEFT} />
+              Back
             </button>
             <button
-              className="btn btn-sm"
+              className="btn btn-quiet btn-sm"
               onClick={advance}
               title="Move on without completing this card"
             >
-              Skip →
+              Skip
+              <Icon d={ARROW_RIGHT} />
             </button>
             {completed.has(card.id) && (
-              <span className="hidden sm:inline">Completed earlier</span>
+              <span className="sess-foot-note hidden sm:inline">
+                Completed earlier
+              </span>
             )}
           </>
         )}
-        <span className="ml-auto">{saving ? "Saving…" : ""}</span>
+        <span className="sess-foot-note ml-auto">
+          {saving
+            ? "Saving…"
+            : practice
+              ? "Practice · nothing is scheduled"
+              : ""}
+        </span>
       </div>
     </div>
   );

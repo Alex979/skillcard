@@ -28,8 +28,10 @@ export class ErrorBoundary extends Component<Props, State> {
     const { error } = this.state;
     if (!error) return this.props.children;
 
+    // A flex child of `#root` rather than a framed view: the crash screen lands
+    // on the bare desk, and takes whatever height is left.
     return (
-      <main className="mx-auto flex min-h-dvh w-full max-w-2xl flex-col justify-center gap-4 px-5 py-10">
+      <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col justify-center gap-4 px-5 py-10">
         <div className="panel flex flex-col gap-4">
           <div className="flex flex-col gap-1">
             <h1 className="text-xl font-semibold">Something broke</h1>

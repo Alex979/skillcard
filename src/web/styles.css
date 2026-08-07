@@ -1,102 +1,1459 @@
 @import "tailwindcss";
 
 /**
- * Tailwind v4 CSS-first config. These tokens are the single source of truth for
- * the host theme: Tailwind turns each into a utility (`bg-surface`,
- * `text-muted`, `rounded-card`, …) *and* emits it as a real CSS variable on
- * :root, which is how `theme.ts` derives the `--sc-*` map handed to cards
- * (SPEC §3.4). Change a color here and both the host and the cards follow.
+ * Skillcard — "The Atelier" design system (docs/design.md).
+ *
+ * Three layers, in this order:
+ *
+ *  1. `@font-face` — self-hosted woff2 subsets from `public/fonts` (served at
+ *     `/fonts/*` in dev by Vite, copied into `dist/web/fonts` for production
+ *     and served from there by the Hono server).
+ *  2. The **palette**: raw `--pal-*` / material variables declared on `:root`
+ *     (Paper, the default) and re-declared under `[data-theme="dark"]`
+ *     (Lamplight). Nothing else in the app hard-codes a colour.
+ *  3. `@theme static inline` — maps the palette onto the semantic token names
+ *     Tailwind turns into utilities (`bg-surface`, `text-muted`, `rounded-sheet`,
+ *     …). `inline` so the utilities reference the palette variable itself and
+ *     follow a theme flip; `static` so every token is emitted on :root even when
+ *     no utility uses it — `theme.ts` reads them back off the live document to
+ *     build the `--sc-*` map handed to cards (SPEC §3.4).
  *
  * The `card-*` ramp is one step lighter than the host chrome — a card sits on
  * top of the host surface, so it reads as raised rather than flush.
  */
-@theme {
-  --color-bg: #0e0f14;
-  --color-surface: #171923;
-  --color-surface-alt: #1f2230;
-  --color-border: #2b2f42;
-  --color-fg: #eceef7;
-  --color-muted: #9aa0b8;
-  --color-accent: #7c8cff;
-  --color-accent-fg: #0d0f16;
-  --color-success: #4ec9a0;
-  --color-danger: #ff7b81;
 
-  --color-card-bg: #12131a;
-  --color-card-surface: #1b1d27;
-  --color-card-surface-alt: #232634;
-  --color-card-border: #31344a;
+/* ------------------------------------------------------------------ */
+/* Fonts — Fraunces (display), Work Sans (UI), IBM Plex Mono (utility) */
+/* latin + latin-ext subsets; Spanish/accented decks need latin-ext.   */
+/* ------------------------------------------------------------------ */
 
-  --color-warn-bg: #3a2230;
-  --color-warn-border: #6c3444;
-  --color-warn-fg: #ffd9de;
+@font-face {
+  font-family: "Fraunces";
+  font-style: italic;
+  font-weight: 300 700;
+  font-display: swap;
+  src: url("/fonts/fraunces-var-italic-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Fraunces";
+  font-style: italic;
+  font-weight: 300 700;
+  font-display: swap;
+  src: url("/fonts/fraunces-var-italic-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Fraunces";
+  font-style: normal;
+  font-weight: 300 700;
+  font-display: swap;
+  src: url("/fonts/fraunces-var-roman-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Fraunces";
+  font-style: normal;
+  font-weight: 300 700;
+  font-display: swap;
+  src: url("/fonts/fraunces-var-roman-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
 
-  --radius-card: 12px;
+@font-face {
+  font-family: "Work Sans";
+  font-style: italic;
+  font-weight: 300 700;
+  font-display: swap;
+  src: url("/fonts/work-sans-var-italic-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Work Sans";
+  font-style: italic;
+  font-weight: 300 700;
+  font-display: swap;
+  src: url("/fonts/work-sans-var-italic-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Work Sans";
+  font-style: normal;
+  font-weight: 300 700;
+  font-display: swap;
+  src: url("/fonts/work-sans-var-roman-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Work Sans";
+  font-style: normal;
+  font-weight: 300 700;
+  font-display: swap;
+  src: url("/fonts/work-sans-var-roman-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
 
-  --font-sans:
-    system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/ibm-plex-mono-400-italic-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/ibm-plex-mono-400-italic-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/ibm-plex-mono-400-roman-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/ibm-plex-mono-400-roman-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/fonts/ibm-plex-mono-500-roman-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/fonts/ibm-plex-mono-500-roman-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* ------------------------------------------------------------------ */
+/* Palette — Paper (default)                                          */
+/* ------------------------------------------------------------------ */
+
+:root {
+  /* ink & paper */
+  --pal-bg: #f3ede2;
+  --pal-surface: #faf6ec;
+  --pal-surface-alt: #ebe3d3;
+  --pal-border: #d8cdb8;
+  --pal-border-strong: #b9ab90;
+  --pal-fg: #2a2029;
+  --pal-muted: #7d7280;
+
+  /* duotone — aubergine acts, moss confirms */
+  --pal-accent: #5a3260;
+  --pal-accent-hover: #6e4275;
+  --pal-accent-fg: #f6f1e7;
+  --pal-success: #6e7f4d;
+  --pal-success-deep: #55663a;
+  --pal-danger: #a84a38;
+
+  --pal-warn-bg: #f0e4c8;
+  --pal-warn-border: #cdb984;
+  --pal-warn-fg: #6d5a24;
+
+  /* the card ramp — one step lighter than the chrome it sits on */
+  --pal-card-bg: #faf6ec;
+  --pal-card-surface: #fffcf3;
+  --pal-card-surface-alt: #f0e9da;
+  --pal-card-border: #ded3bf;
+  --pal-card-border-strong: #c5b79b;
+
+  /* duotone tints, mixed against the sheet; recalibrated for Lamplight */
+  --tint-moss: color-mix(in srgb, var(--pal-success) 10%, var(--pal-surface));
+  --tint-moss-hi: color-mix(in srgb, var(--pal-success) 15%, var(--pal-surface));
+  --tint-ink: color-mix(in srgb, var(--pal-accent) 7%, var(--pal-surface));
+  --tint-ink-hi: color-mix(in srgb, var(--pal-accent) 12%, var(--pal-surface));
+  --wash-moss: color-mix(in srgb, var(--pal-success) 7%, transparent);
+  --wash-danger: color-mix(in srgb, var(--pal-danger) 7%, transparent);
+  --wash-ink: color-mix(in srgb, var(--pal-accent) 8%, transparent);
+
+  /**
+   * The same duotone, mixed against the *card* ramp instead of the chrome, and
+   * handed to cards as `--sc-tint-*` / `--sc-wash-*` (theme.ts). Cards cannot
+   * mix these themselves: the percentages are per-theme (§3.2) and a card is
+   * never told which theme it is in.
+   */
+  --card-tint-moss: color-mix(
+    in srgb,
+    var(--pal-success) 10%,
+    var(--pal-card-surface)
+  );
+  --card-tint-moss-hi: color-mix(
+    in srgb,
+    var(--pal-success) 15%,
+    var(--pal-card-surface)
+  );
+  --card-tint-ink: color-mix(
+    in srgb,
+    var(--pal-accent) 7%,
+    var(--pal-card-surface)
+  );
+  --card-tint-ink-hi: color-mix(
+    in srgb,
+    var(--pal-accent) 12%,
+    var(--pal-card-surface)
+  );
+  --card-tint-danger: color-mix(
+    in srgb,
+    var(--pal-danger) 10%,
+    var(--pal-card-surface)
+  );
+  --card-wash-moss: color-mix(in srgb, var(--pal-success) 7%, transparent);
+  --card-wash-danger: color-mix(in srgb, var(--pal-danger) 7%, transparent);
+  --card-wash-ink: color-mix(in srgb, var(--pal-accent) 8%, transparent);
+
+  /**
+   * The gap around the app frame — how much darker desk shows on each side of
+   * the folio. Applied as padding on `#root`, and only from `sm` up: below that
+   * the frame is full-bleed (see `.app-frame`).
+   */
+  --frame-gap: clamp(12px, 3vw, 40px);
+
+  /* material: grain, shadow, letterpress */
+  --grain-img: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='200' height='200' filter='url(%23g)'/%3E%3C/svg%3E");
+  --grain-opacity: 0.055;
+  --grain-sheet: 0.028;
+  --desk-tint: rgb(42 32 41 / 0.05);
+  --shadow-sheet: 0 1px 2px rgb(42 32 41 / 0.06), 0 6px 24px rgb(42 32 41 / 0.07);
+  --shadow-lift: 0 2px 4px rgb(42 32 41 / 0.07), 0 10px 32px rgb(42 32 41 / 0.09);
+  --shadow-btn: 0 1px 2px rgb(42 32 41 / 0.1);
+  --press: inset 0 1px 2px rgb(42 32 41 / 0.16);
+  --press-deep: inset 0 1px 3px rgb(20 12 20 / 0.3);
+  --scrim: rgb(42 32 41 / 0.42);
+
+  /* motion — calm, never longer than 250ms */
+  --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+  --dur: 180ms;
+  --dur-press: 120ms;
+
+  color-scheme: light;
+}
+
+/* ------------------------------------------------------------------ */
+/* Palette — Lamplight (dark): the same desk after dark. Warm          */
+/* charcoal-brown, not plum; aubergine survives only as accent ink.    */
+/* ------------------------------------------------------------------ */
+
+[data-theme="dark"] {
+  --pal-bg: #1a1613;
+  --pal-surface: #251f18;
+  --pal-surface-alt: #322a21;
+  --pal-border: #453b2f;
+  --pal-border-strong: #5d5042;
+  --pal-fg: #ede5d6;
+  --pal-muted: #a3978a;
+
+  --pal-accent: #c393c6;
+  --pal-accent-hover: #d1a6d3;
+  --pal-accent-fg: #241c28;
+  --pal-success: #9fb373;
+  --pal-success-deep: #aabc85;
+  --pal-danger: #d98a77;
+
+  --pal-warn-bg: #3a3120;
+  --pal-warn-border: #6d5c33;
+  --pal-warn-fg: #e5cf95;
+
+  --pal-card-bg: #211b15;
+  --pal-card-surface: #2c251d;
+  --pal-card-surface-alt: #392f25;
+  --pal-card-border: #4d4233;
+  --pal-card-border-strong: #665844;
+
+  /* the ink tint needs more of itself to read as aubergine over brown;
+     moss needs a touch more to separate from the stock. */
+  --tint-moss: color-mix(in srgb, var(--pal-success) 19%, var(--pal-surface));
+  --tint-moss-hi: color-mix(in srgb, var(--pal-success) 26%, var(--pal-surface));
+  --tint-ink: color-mix(in srgb, var(--pal-accent) 16%, var(--pal-surface));
+  --tint-ink-hi: color-mix(in srgb, var(--pal-accent) 24%, var(--pal-surface));
+  --wash-moss: color-mix(in srgb, var(--pal-success) 13%, transparent);
+  --wash-danger: color-mix(in srgb, var(--pal-danger) 13%, transparent);
+  --wash-ink: color-mix(in srgb, var(--pal-accent) 17%, transparent);
+
+  --card-tint-moss: color-mix(
+    in srgb,
+    var(--pal-success) 19%,
+    var(--pal-card-surface)
+  );
+  --card-tint-moss-hi: color-mix(
+    in srgb,
+    var(--pal-success) 26%,
+    var(--pal-card-surface)
+  );
+  --card-tint-ink: color-mix(
+    in srgb,
+    var(--pal-accent) 16%,
+    var(--pal-card-surface)
+  );
+  --card-tint-ink-hi: color-mix(
+    in srgb,
+    var(--pal-accent) 24%,
+    var(--pal-card-surface)
+  );
+  --card-tint-danger: color-mix(
+    in srgb,
+    var(--pal-danger) 19%,
+    var(--pal-card-surface)
+  );
+  --card-wash-moss: color-mix(in srgb, var(--pal-success) 13%, transparent);
+  --card-wash-danger: color-mix(in srgb, var(--pal-danger) 13%, transparent);
+  --card-wash-ink: color-mix(in srgb, var(--pal-accent) 17%, transparent);
+
+  --grain-opacity: 0.085;
+  --grain-sheet: 0.042;
+  --desk-tint: rgb(12 6 0 / 0.1);
+  --shadow-sheet: 0 1px 2px rgb(0 0 0 / 0.34), 0 8px 28px rgb(0 0 0 / 0.4);
+  --shadow-lift: 0 2px 5px rgb(0 0 0 / 0.38), 0 14px 38px rgb(0 0 0 / 0.46);
+  --shadow-btn: 0 1px 2px rgb(0 0 0 / 0.4);
+  --press: inset 0 1px 2px rgb(0 0 0 / 0.42);
+  --press-deep: inset 0 1px 3px rgb(0 0 0 / 0.38);
+  --scrim: rgb(0 0 0 / 0.62);
+
+  color-scheme: dark;
+}
+
+/* ------------------------------------------------------------------ */
+/* Semantic tokens → Tailwind utilities                                */
+/* ------------------------------------------------------------------ */
+
+@theme static inline {
+  --color-bg: var(--pal-bg);
+  --color-surface: var(--pal-surface);
+  --color-surface-alt: var(--pal-surface-alt);
+  --color-border: var(--pal-border);
+  --color-border-strong: var(--pal-border-strong);
+  --color-fg: var(--pal-fg);
+  --color-muted: var(--pal-muted);
+
+  --color-accent: var(--pal-accent);
+  --color-accent-hover: var(--pal-accent-hover);
+  --color-accent-fg: var(--pal-accent-fg);
+  --color-success: var(--pal-success);
+  --color-success-deep: var(--pal-success-deep);
+  --color-danger: var(--pal-danger);
+
+  --color-card-bg: var(--pal-card-bg);
+  --color-card-surface: var(--pal-card-surface);
+  --color-card-surface-alt: var(--pal-card-surface-alt);
+  --color-card-border: var(--pal-card-border);
+  --color-card-border-strong: var(--pal-card-border-strong);
+
+  --color-warn-bg: var(--pal-warn-bg);
+  --color-warn-border: var(--pal-warn-border);
+  --color-warn-fg: var(--pal-warn-fg);
+
+  --radius-sheet: 10px;
+  --radius-btn: 7px;
+  --radius-row: 8px;
+  --radius-pill: 999px;
+  /* What a card frame is rounded with, and what cards get as `--sc-radius`. */
+  --radius-card: 10px;
+
+  --font-display: "Fraunces", Georgia, "Times New Roman", serif;
+  /* Single-line on purpose: these strings are handed to cards verbatim as
+     `--sc-font` / `--sc-font-mono` (see theme.ts). */
+  /* prettier-ignore */
+  --font-sans: "Work Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  /* prettier-ignore */
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 @layer base {
-  :root {
-    color-scheme: dark;
-  }
-
   html,
-  body,
-  #root {
+  body {
     height: 100%;
   }
 
+  /**
+   * The desk (docs/design.md §6): the page itself is `--color-bg` under the
+   * `--desk-tint` wash, one step darker than the app frame that sits on it.
+   * That is the first of three surfaces — desk, frame, sheet — and the reason
+   * the app reads as an object on a table rather than a wall of paper.
+   */
   body {
-    @apply bg-bg text-fg font-sans text-[15px] leading-normal antialiased;
+    @apply bg-bg text-fg font-sans antialiased;
     margin: 0;
+    font-size: 15px;
+    line-height: 1.6;
+    background-image: linear-gradient(var(--desk-tint), var(--desk-tint));
+    text-rendering: optimizeLegibility;
+  }
+
+  /**
+   * The desk showing around the app frame. The gap is padding here rather than
+   * a margin on the frame itself: a flex item sized `width: 100%` measures the
+   * container's *inner* box and would overflow by its own margins, and a flex
+   * container keeps its bottom padding even when the content runs long.
+   */
+  #root {
+    display: flex;
+    flex-direction: column;
+    min-height: 100dvh;
+  }
+
+  @media (min-width: 640px) {
+    #root {
+      padding: var(--frame-gap);
+    }
+  }
+
+  /**
+   * The paper grain. One fixed tile over the whole viewport, *above* the
+   * sheets rather than behind them — the point is that it reads as the tooth
+   * of the stock everything is printed on, not a texture under a lid. Purely
+   * decorative, so it never takes a pointer event. z-40 keeps it below the
+   * modal layer (z-50), which brings its own sheet grain.
+   */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    pointer-events: none;
+    opacity: var(--grain-opacity);
+    background-image: var(--grain-img);
+    background-size: 200px 200px;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--color-accent) 22%, transparent);
+  }
+
+  /* Calm by default, still by preference. */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      transition-duration: 0.01ms !important;
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+    }
+
+    *:active {
+      transform: none !important;
+    }
   }
 }
 
 @layer components {
-  .panel {
-    @apply rounded-card border border-border bg-surface p-4 sm:p-5;
+  /* ---- the app frame ---------------------------------------------- */
+
+  /**
+   * The folio the whole app is printed on — the second of the three surfaces
+   * (desk → frame → sheet). It is `--color-bg` *without* the desk wash, so the
+   * frame reads as lifted off the page it sits on, and every view renders
+   * inside exactly one of these (see `App.tsx`).
+   *
+   * A flex column, because the session hangs its height off it: the session's
+   * `<main>` is the flex child that takes the remaining room, and the card
+   * iframe grows into that. Below `sm` the frame goes full-bleed — a phone has
+   * no room to spend on a margin, and the desk is not worth a lost line of
+   * card.
+   */
+  .app-frame {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    width: 100%;
+    background: var(--color-bg);
   }
 
+  /**
+   * Focus the app moved rather than the user: the frame catches it on a screen
+   * change, a modal sheet catches it on open (`App.tsx`, `Overlay.tsx`). Both
+   * are the whole of what just appeared, and an outline drawn round the whole
+   * of it says nothing the change of scene has not already said.
+   */
+  .app-frame:focus-visible,
+  .panel[tabindex]:focus-visible {
+    outline: none;
+  }
+
+  @media (min-width: 640px) {
+    .app-frame {
+      max-width: 1440px;
+      margin-inline: auto;
+      border: 1px solid var(--color-border);
+      border-radius: 12px;
+      box-shadow: var(--shadow-sheet);
+    }
+  }
+
+  /* ---- display type ---------------------------------------------- */
+
+  .display {
+    font-family: var(--font-display);
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    font-variation-settings: "SOFT" 3, "WONK" 1;
+  }
+
+  /* Editorial accents: section headings, taglines, invitations. */
+  .display-em {
+    font-family: var(--font-display);
+    font-style: italic;
+    font-weight: 400;
+    letter-spacing: -0.01em;
+    font-variation-settings: "SOFT" 6, "WONK" 1;
+  }
+
+  .u-mono {
+    font-family: var(--font-mono);
+    font-variant-ligatures: none;
+  }
+
+  /* ---- the sheet -------------------------------------------------- */
+
+  .panel {
+    position: relative;
+    border-radius: var(--radius-sheet);
+    border: 1px solid var(--color-border);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-sheet);
+    @apply p-4 sm:p-5;
+  }
+
+  /* Half-strength grain: the stock is smoother than the desk, but it is
+     still stock. */
+  .panel::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    opacity: var(--grain-sheet);
+    background-image: var(--grain-img);
+    background-size: 200px 200px;
+  }
+
+  /* ---- buttons ---------------------------------------------------- */
+
   .btn {
-    @apply inline-flex cursor-pointer items-center justify-center gap-2
-      rounded-[9px] border border-border bg-surface-alt px-3.5 py-2
-      text-[15px] text-fg transition-colors;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    cursor: pointer;
+    white-space: nowrap;
+    font-family: var(--font-sans);
+    font-weight: 500;
+    font-size: 13.5px;
+    line-height: 1;
+    padding: 10px 15px;
+    border-radius: var(--radius-btn);
+    border: 1px solid var(--color-border);
+    background: var(--color-surface-alt);
+    color: var(--color-fg);
+    transition:
+      background-color var(--dur) var(--ease),
+      border-color var(--dur) var(--ease),
+      color var(--dur) var(--ease),
+      box-shadow var(--dur-press) var(--ease),
+      transform var(--dur-press) var(--ease);
   }
 
   .btn:hover:not(:disabled) {
-    @apply border-accent;
+    border-color: var(--color-border-strong);
+    background: var(--color-surface);
+  }
+
+  /* Letterpress — every button takes the impression when pressed. */
+  .btn:active:not(:disabled) {
+    transform: translateY(1px);
+    box-shadow: var(--press);
   }
 
   .btn:disabled {
-    @apply cursor-default opacity-50;
+    cursor: default;
+    opacity: 0.5;
   }
 
   .btn-primary {
-    @apply border-accent bg-accent font-semibold text-accent-fg;
+    background: var(--color-accent);
+    border-color: transparent;
+    color: var(--color-accent-fg);
+    box-shadow: var(--shadow-btn);
   }
 
   .btn-primary:hover:not(:disabled) {
-    @apply brightness-110;
+    background: var(--color-accent-hover);
+    border-color: transparent;
+  }
+
+  .btn-primary:active:not(:disabled) {
+    box-shadow: var(--press-deep);
   }
 
   .btn-ghost {
-    @apply bg-transparent;
+    background: transparent;
+  }
+
+  .btn-ghost:hover:not(:disabled) {
+    background: var(--color-surface-alt);
+    border-color: var(--color-border-strong);
+  }
+
+  /* A text button that carries no weight until you reach for it. */
+  .btn-quiet {
+    background: transparent;
+    border-color: transparent;
+    color: var(--color-muted);
+    padding: 10px 11px;
+  }
+
+  .btn-quiet:hover:not(:disabled) {
+    color: var(--color-accent);
+    background: var(--color-surface-alt);
+    border-color: transparent;
+  }
+
+  /* Quiet until hovered, then plainly destructive — "Reset progress". */
+  .btn-risk {
+    background: transparent;
+    border-color: transparent;
+    color: var(--color-muted);
+    padding: 10px 11px;
+  }
+
+  .btn-risk:hover:not(:disabled) {
+    color: var(--color-danger);
+    background: var(--wash-danger);
+    border-color: transparent;
+  }
+
+  /* Destructive confirmation only — never a resting state in the chrome. */
+  .btn-danger {
+    background: var(--color-danger);
+    border-color: transparent;
+    color: var(--color-accent-fg);
+    box-shadow: var(--shadow-btn);
+  }
+
+  .btn-danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--color-danger) 86%, var(--color-fg));
+    border-color: transparent;
+  }
+
+  .btn-danger:active:not(:disabled) {
+    box-shadow: var(--press-deep);
   }
 
   .btn-sm {
-    @apply px-2.5 py-1.5 text-[13px];
+    font-size: 12.5px;
+    padding: 7px 12px;
   }
+
+  /* Square icon-only button — the theme toggle, carets, quiet affordances. */
+  .btn-icon {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    background: transparent;
+    border-color: transparent;
+    color: var(--color-muted);
+  }
+
+  .btn-icon:hover:not(:disabled) {
+    color: var(--color-accent);
+    background: var(--color-surface-alt);
+    border-color: var(--color-border);
+  }
+
+  /* ---- tags ------------------------------------------------------- */
 
   .tag {
-    @apply inline-block shrink-0 rounded-full border border-border px-2 py-0.5
-      text-[11px] tracking-[0.06em] text-muted uppercase;
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 400;
+    line-height: 1;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 4px 9px 3px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--color-border);
+    background: var(--color-surface-alt);
+    color: var(--color-muted);
   }
 
+  .tag-ink {
+    border-color: color-mix(in srgb, var(--color-accent) 38%, var(--color-border));
+    background: var(--wash-ink);
+    color: var(--color-accent);
+  }
+
+  .tag-moss {
+    border-color: color-mix(
+      in srgb,
+      var(--color-success) 42%,
+      var(--color-border)
+    );
+    background: var(--wash-moss);
+    color: var(--color-success-deep);
+  }
+
+  .tag-bare {
+    background: transparent;
+  }
+
+  /* ---- notices ---------------------------------------------------- */
+
   .banner {
-    @apply flex items-center justify-between gap-3 rounded-[10px]
-      border border-warn-border bg-warn-bg px-3.5 py-2.5 text-warn-fg;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border-radius: var(--radius-row);
+    border: 1px solid var(--color-warn-border);
+    background: var(--color-warn-bg);
+    color: var(--color-warn-fg);
+    padding: 11px 14px;
+  }
+
+  /* Thin-line icon set (Phosphor-thin proportions), used sparingly. */
+  .ico {
+    width: 17px;
+    height: 17px;
+    flex: none;
+    display: block;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.25;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .ico-sm {
+    width: 14px;
+    height: 14px;
+  }
+
+  /* ---- botanical marks (docs/design.md §5) ------------------------ */
+
+  .mark {
+    display: block;
+  }
+
+  /* A cover mark is drawn past its own plate and cropped by the sheet instead;
+     the UA's default `overflow: hidden` on `<svg>` would cut it short first. */
+  .mark > svg {
+    overflow: visible;
+  }
+
+  /* Stroke-only linework: aubergine stems, moss foliage, seed dots the only
+     fills. `non-scaling-stroke` is what lets one drawing serve a 30px shelf
+     mark and a 118px cover crop without the line weight changing. */
+  .mk-stem,
+  .mk-stem-thin,
+  .mk-leaf,
+  .mk-vein {
+    fill: none;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    vector-effect: non-scaling-stroke;
+  }
+
+  .mk-stem {
+    stroke: var(--color-accent);
+    stroke-width: 1.6;
+  }
+
+  .mk-stem-thin {
+    stroke: var(--color-accent);
+    stroke-width: 1.25;
+  }
+
+  .mk-leaf {
+    stroke: var(--color-success);
+    stroke-width: 1.35;
+  }
+
+  .mk-vein {
+    stroke: var(--color-success);
+    stroke-width: 1;
+    opacity: 0.7;
+  }
+
+  .mk-dot {
+    fill: var(--color-success);
+    stroke: none;
+  }
+
+  .mk-dot-ink {
+    fill: var(--color-accent);
+    stroke: none;
+  }
+
+  /* The session flourish: the same plate drawn moss-forward, with aubergine
+     left only in the seed dots (docs/design.md §5). */
+  .mark-moss .mk-stem,
+  .mark-moss .mk-stem-thin {
+    stroke: var(--color-success);
+  }
+
+  .mark-moss .mk-leaf,
+  .mark-moss .mk-vein {
+    stroke: var(--color-success-deep);
+  }
+
+  .mark-moss .mk-dot {
+    fill: var(--color-accent);
+  }
+
+  /* Shelf size: the same weights would read as a blot at 30px. */
+  .mark-sm .mk-stem {
+    stroke-width: 1.3;
+  }
+
+  .mark-sm .mk-stem-thin {
+    stroke-width: 1.05;
+  }
+
+  .mark-sm .mk-leaf {
+    stroke-width: 1.15;
+  }
+
+  /* Anchored past the sheet's top-right corner and cropped by it, like a plate
+     bound slightly off-register. */
+  .mark-cover {
+    position: absolute;
+    top: -20px;
+    right: -18px;
+    width: 118px;
+    height: 144px;
+    pointer-events: none;
+    overflow: visible;
+  }
+
+  /* ---- the library ------------------------------------------------ */
+
+  /* Italic Fraunces over a hairline rule — the only ornament in the layout. */
+  .sec-head {
+    display: flex;
+    align-items: baseline;
+    gap: 16px;
+    margin-bottom: 20px;
+  }
+
+  .sec-head-rule {
+    flex: 1;
+    height: 1px;
+    background: var(--color-border);
+    transform: translateY(-4px);
+  }
+
+  .sec-head-meta {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--color-muted);
+    white-space: nowrap;
+  }
+
+  /* A deck cover: a `.panel` that crops its mark and lifts under the pointer. */
+  .cover {
+    overflow: hidden;
+    transition:
+      box-shadow var(--dur) var(--ease),
+      transform var(--dur) var(--ease),
+      border-color var(--dur) var(--ease);
+  }
+
+  .cover:hover {
+    box-shadow: var(--shadow-lift);
+    transform: translateY(-1px);
+    border-color: var(--color-border-strong);
+  }
+
+  .cover-title {
+    font-family: var(--font-display);
+    font-weight: 560;
+    font-size: 26px;
+    line-height: 1.18;
+    letter-spacing: -0.015em;
+    font-variation-settings: "SOFT" 3;
+  }
+
+  .cover-meta {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    letter-spacing: 0.04em;
+    color: var(--color-muted);
+  }
+
+  /* The moss fragment: what is actually waiting for you. */
+  .cover-meta b {
+    color: var(--color-success-deep);
+    font-weight: 500;
+  }
+
+  /* The invitation tile — a dashed sheet that is not yet a deck. */
+  .invite {
+    border: 1px dashed var(--color-border-strong);
+    border-radius: var(--radius-sheet);
+    background: color-mix(in srgb, var(--color-surface) 42%, transparent);
+    transition:
+      border-color var(--dur) var(--ease),
+      background-color var(--dur) var(--ease);
+    @apply p-4 sm:p-5;
+  }
+
+  .invite:hover {
+    border-color: var(--color-accent);
+    background: color-mix(in srgb, var(--color-surface) 72%, transparent);
+  }
+
+  /* The disclosure caret, on covers and shelf rows alike. */
+  .caret .ico {
+    transition: transform var(--dur) var(--ease);
+  }
+
+  .caret-open .ico {
+    transform: rotate(180deg);
+  }
+
+  /* ---- the expanded card list ------------------------------------- */
+
+  .dl-row {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    text-align: left;
+    cursor: pointer;
+    font-family: var(--font-sans);
+    color: var(--color-fg);
+    padding: 8px 12px;
+    border-radius: 6px;
+    transition: background-color var(--dur) var(--ease);
+  }
+
+  .dl-row:hover {
+    background: var(--color-surface-alt);
+  }
+
+  .dl-title {
+    font-size: 14px;
+    line-height: 1.35;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .dl-due {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.04em;
+    color: var(--color-muted);
+    min-width: 66px;
+    text-align: right;
+  }
+
+  /* Moss for "now": the same green that means "right" in a session. */
+  .dl-due-now {
+    color: var(--color-success-deep);
+  }
+
+  /* ---- the shelf --------------------------------------------------- */
+
+  /* The rule belongs to the item, not the row: an expanded deck keeps its card
+     list on the near side of the hairline. */
+  .shelf-item {
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .shelf-item:last-child {
+    border-bottom: 0;
+  }
+
+  .shelf-row {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 12px;
+    border-radius: var(--radius-row);
+    transition: background-color var(--dur) var(--ease);
+  }
+
+  .shelf-row:hover {
+    background: var(--color-surface-alt);
+  }
+
+  .shelf-title {
+    font-family: var(--font-display);
+    font-weight: 560;
+    font-size: 17px;
+    letter-spacing: -0.01em;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .shelf-meta {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.04em;
+    color: var(--color-muted);
+    white-space: nowrap;
+  }
+
+  /* ---- the session (docs/design.md §6.2) --------------------------- */
+
+  /* The whisper header: the full masthead does not follow you into a session,
+     so this row is the whole of the chrome. */
+  .sess-deck {
+    font-family: var(--font-sans);
+    font-weight: 500;
+    font-size: 14px;
+    line-height: 1.25;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sess-count {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    letter-spacing: 0.04em;
+    color: var(--color-muted);
+    white-space: nowrap;
+  }
+
+  .sess-card-title {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.04em;
+    color: var(--color-muted);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* A 2px ink rule on the sheet's top shoulder. No percentage, no numbers —
+     the width is the whole message. */
+  .sess-progress {
+    height: 2px;
+    border-radius: 2px;
+    overflow: hidden;
+    background: var(--color-border);
+  }
+
+  .sess-progress-fill {
+    height: 100%;
+    border-radius: 2px;
+    background: var(--color-accent);
+    transition: width var(--dur) var(--ease);
+  }
+
+  .sess-foot-note {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.04em;
+    color: var(--color-muted);
+    white-space: nowrap;
+  }
+
+  /* ---- the card sheet ---------------------------------------------- */
+
+  /**
+   * The raised sheet the card is printed on. The chrome (border, radius,
+   * shadow) belongs to `.card-frame` — the iframe itself — so the generation
+   * preview gets the same treatment without this wrapper. What the wrapper adds
+   * is the half-strength grain, which cannot live on a replaced element:
+   * `<iframe>` has no `::after`. Positioned, so it paints over the frame.
+   */
+  .card-sheet {
+    position: relative;
+    display: flex;
+    flex: 1 1 auto;
+    min-height: 0;
+    flex-direction: column;
+  }
+
+  .card-sheet::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: var(--radius-sheet);
+    opacity: var(--grain-sheet);
+    background-image: var(--grain-img);
+    background-size: 200px 200px;
+  }
+
+  .card-frame {
+    display: block;
+    width: 100%;
+    flex: 1 1 auto;
+    min-height: 420px;
+    border: 1px solid var(--color-card-border);
+    border-radius: var(--radius-sheet);
+    background: var(--color-card-bg);
+    box-shadow: var(--shadow-sheet);
+  }
+
+  @media (min-width: 640px) {
+    .card-frame {
+      min-height: 520px;
+    }
+  }
+
+  /* ---- session complete (docs/design.md §6.3) ---------------------- */
+
+  .done-title {
+    font-family: var(--font-display);
+    font-weight: 560;
+    font-size: 28px;
+    line-height: 1.2;
+    letter-spacing: -0.015em;
+    font-variation-settings: "SOFT" 4;
+  }
+
+  .done-meta {
+    font-size: 15px;
+    color: var(--color-muted);
+  }
+
+  /* Numbers and times are utility, so they are set in mono against the prose. */
+  .done-meta span {
+    font-family: var(--font-mono);
+    font-size: 13.5px;
+    color: var(--color-fg);
+  }
+
+  /* ---- the writing desk (docs/design.md §6.4) ---------------------- */
+
+  .wd-title {
+    font-family: var(--font-display);
+    font-style: italic;
+    font-weight: 400;
+    font-size: 32px;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+    font-variation-settings: "SOFT" 6, "WONK" 1;
+  }
+
+  .wd-sub {
+    font-size: 15px;
+    color: var(--color-muted);
+  }
+
+  /* The thing being commissioned *for* — set in the display face, in ink. */
+  .wd-sub em {
+    font-family: var(--font-display);
+    font-style: italic;
+    font-size: 16px;
+    color: var(--color-fg);
+  }
+
+  .wd-label {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--color-muted);
+  }
+
+  /**
+   * A field written on, rather than typed into: the same raised stock as a
+   * sheet, with the prompt itself set in italic display type. No grain — a
+   * replaced element has no `::after`, and the viewport tile covers it anyway.
+   */
+  .wd-sheet-input {
+    width: 100%;
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.6;
+    color: var(--color-fg);
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sheet);
+    box-shadow: var(--shadow-sheet);
+    padding: 13px 16px;
+    transition:
+      border-color var(--dur) var(--ease),
+      box-shadow var(--dur) var(--ease);
+  }
+
+  .wd-sheet-input::placeholder {
+    font-family: var(--font-display);
+    font-style: italic;
+    font-size: 16px;
+    color: var(--color-muted);
+    opacity: 1;
+  }
+
+  .wd-sheet-input:hover:not(:disabled) {
+    border-color: var(--color-border-strong);
+  }
+
+  .wd-sheet-input:focus {
+    border-color: var(--color-border-strong);
+  }
+
+  .wd-sheet-input:disabled {
+    opacity: 0.6;
+  }
+
+  /* The deck id is an identifier, so it is set as one. Restated at this
+     specificity because `.u-mono` alone loses to the rule above it. */
+  .wd-sheet-input.u-mono {
+    font-family: var(--font-mono);
+    font-size: 14px;
+  }
+
+  .wd-sheet-input.u-mono::placeholder {
+    font-family: var(--font-mono);
+    font-size: 14px;
+    font-style: normal;
+  }
+
+  /**
+   * The pipeline as margin notes (docs/design.md §6.4): a hairline spine with
+   * the stages written against it, not a progress bar. Done is moss, the live
+   * one is aubergine and breathes, everything ahead is a muted mono dot.
+   */
+  .pipe {
+    padding-left: 16px;
+    border-left: 1px solid var(--color-border);
+  }
+
+  .pipe-item {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 7px 0;
+  }
+
+  .pipe-glyph {
+    flex: none;
+    width: 14px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1;
+    color: var(--color-muted);
+  }
+
+  .pipe-name {
+    font-size: 14px;
+    color: var(--color-muted);
+  }
+
+  .pipe-detail {
+    font-size: 13px;
+    color: var(--color-muted);
+  }
+
+  .pipe-done .pipe-glyph,
+  .pipe-done .pipe-name {
+    color: var(--color-success-deep);
+  }
+
+  .pipe-live .pipe-glyph,
+  .pipe-live .pipe-name {
+    color: var(--color-accent);
+  }
+
+  .pipe-live .pipe-name {
+    font-weight: 500;
+  }
+
+  /* The breathing dot — one of the two looping animations in the app. */
+  .pipe-live .pipe-name::after {
+    content: "";
+    display: inline-block;
+    width: 5px;
+    height: 5px;
+    margin-left: 8px;
+    border-radius: 50%;
+    transform: translateY(-2px);
+    background: var(--color-accent);
+    animation: sc-breathe 1.8s var(--ease) infinite;
+  }
+
+  .pipe-retry .pipe-glyph,
+  .pipe-retry .pipe-name {
+    color: var(--color-warn-fg);
+  }
+
+  .pipe-failed .pipe-glyph,
+  .pipe-failed .pipe-name {
+    color: var(--color-danger);
+  }
+
+  .pipe-check {
+    display: block;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .pipe-spin {
+    display: block;
+    width: 12px;
+    height: 12px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transform-origin: 50% 50%;
+    animation: sc-spin 1.6s linear infinite;
+  }
+
+  /* ---- the brief, set off editorially ------------------------------ */
+
+  .brief-kicker {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--color-muted);
+  }
+
+  .brief-title {
+    font-family: var(--font-display);
+    font-weight: 560;
+    font-size: 22px;
+    line-height: 1.25;
+    letter-spacing: -0.015em;
+    font-variation-settings: "SOFT" 3;
+  }
+
+  /* The objective is the one sentence worth quoting, so it is quoted. */
+  .brief-obj {
+    padding-left: 16px;
+    border-left: 1px solid var(--color-border-strong);
+    font-family: var(--font-display);
+    font-style: italic;
+    font-weight: 400;
+    font-size: 16px;
+    line-height: 1.5;
+    letter-spacing: -0.005em;
+    font-variation-settings: "SOFT" 5;
+    color: var(--color-fg);
+    max-width: 46ch;
+  }
+
+  .proof-note {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.04em;
+    color: var(--color-muted);
+  }
+
+  /**
+   * The oversized stem behind the page's lower-right corner. Marginalia, at
+   * marginalia's weight — and never in the way of a pointer.
+   */
+  .mark-ghost {
+    position: absolute;
+    right: -30px;
+    bottom: -40px;
+    width: 300px;
+    height: 360px;
+    pointer-events: none;
+    opacity: 0.07;
+    overflow: visible;
+  }
+
+  [data-theme="dark"] .mark-ghost {
+    opacity: 0.1;
+  }
+
+  /* ---- the deck build list ----------------------------------------- */
+
+  .build-row {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .build-row:last-child {
+    border-bottom: 0;
+  }
+
+  .build-glyph {
+    flex: none;
+    width: 14px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--color-muted);
+  }
+
+  .build-ok .build-glyph {
+    color: var(--color-success-deep);
+  }
+
+  .build-failed .build-glyph {
+    color: var(--color-danger);
+  }
+
+  .build-title {
+    font-size: 14px;
+    line-height: 1.4;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .build-error {
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--color-danger);
+  }
+}
+
+/* The app's only looping animations (docs/design.md §3.5), declared outside the
+   components layer so their names are not layer-scoped. */
+@keyframes sc-breathe {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes sc-spin {
+  to {
+    transform: rotate(360deg);
   }
 }
