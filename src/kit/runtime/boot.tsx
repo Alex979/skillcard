@@ -82,7 +82,7 @@ class CardErrorBoundary extends Component<
 
   render() {
     if (this.state.message === null) return this.props.children;
-    return <Fatal title="This card crashed" body={this.state.message} />;
+    return <Fatal title="This card stopped working" body={this.state.message} />;
   }
 }
 
