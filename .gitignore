@@ -6,6 +6,9 @@ data/
 .env
 .env.local
 
+# Local tool config (Claude Code launch/preview settings), not app code.
+.claude/
+
 # Decks are local user data; only the demo seed deck is committed.
 decks/*
 !decks/demo/
