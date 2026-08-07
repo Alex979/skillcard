@@ -1,7 +1,11 @@
 import { Component, useEffect, useState } from "react";
 import type { ComponentType, ErrorInfo, ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import type { HostInitPayload, Theme } from "../../shared/types";
+import type {
+  HostInitPayload,
+  HostThemePayload,
+  Theme,
+} from "../../shared/types";
 import { onHostMessage, sendToHost } from "../bridge";
 import { CardProvider } from "../context";
 import { BASE_CSS } from "./styles";
@@ -40,14 +44,39 @@ function injectBaseStyles(): void {
   document.head.appendChild(style);
 }
 
-/** Write the host palette onto `:root` (SPEC §3.4). Inline properties beat the fallbacks. */
+/**
+ * Write the host palette onto `:root` (SPEC §3.4). Inline properties beat the
+ * fallbacks in BASE_CSS.
+ *
+ * Every entry is validated rather than trusted: this runs for `host:init` and
+ * again for every `host:theme` push, and a payload that is not a map of custom
+ * properties must be ignored, not allowed to set real CSS properties on the
+ * document root.
+ */
 function applyTheme(theme: Theme | undefined): void {
   if (!theme || typeof theme !== "object") return;
   const root = document.documentElement;
   for (const name of Object.keys(theme)) {
     const value = theme[name];
-    if (typeof value === "string") root.style.setProperty(name, value);
+    if (name.startsWith("--") && typeof value === "string") {
+      root.style.setProperty(name, value);
+    }
   }
+}
+
+/**
+ * Follow the host's theme for the life of the frame (SPEC §3.4).
+ *
+ * `host:init` carries the palette once, which is enough to paint but not enough
+ * to *stay* right: the user can flip Paper ↔ Lamplight while a card is open.
+ * Installed by `boot` rather than by the card runtime so a card that never
+ * mounted — the fatal path below — still follows the flip.
+ */
+function followHostTheme(): void {
+  onHostMessage((type, payload) => {
+    if (type !== "host:theme") return;
+    applyTheme((payload as Partial<HostThemePayload>).theme);
+  });
 }
 
 /**
@@ -154,6 +183,7 @@ export function boot(exports: unknown): void {
   booted = true;
 
   injectBaseStyles();
+  followHostTheme();
   installGlobalErrorReporting();
 
   let container = document.getElementById("sc-root");

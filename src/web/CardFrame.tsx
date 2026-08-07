@@ -6,6 +6,7 @@ import type {
   Outcome,
   Theme,
 } from "../shared/types";
+import { readCardTheme } from "./theme";
 
 /**
  * What the frame is doing right now.
@@ -44,7 +45,6 @@ interface Props {
   js?: string;
   sessionId: string;
   seed: number;
-  theme: Theme;
   onComplete: (outcome: Outcome | undefined) => void;
   onError: (message: string) => void;
   /** Fired on `card:ready` — the generation preview uses it as the load check. */
@@ -286,8 +286,10 @@ function bootstrapStyle(theme: Theme): string {
  * `window.__SC_MODULES` and `window.__SC_BOOT`, each library chunk adds itself
  * to the registry, the card's bundle reads the registry as it evaluates and
  * leaves its exports on `window.__SC_CARD`, and only then does `__SC_BOOT`
- * mount it. Every script is inline text — the frame is an opaque origin and
- * cannot fetch anything.
+ * mount it. Every script is inline text: the frame is an opaque origin, so a
+ * `<script src>` would be a cross-origin request the host cannot vouch for.
+ * (The one thing the frame does fetch is `/fonts/*.woff2`, which the host
+ * serves CORS-open for exactly this — see kit/runtime/styles.ts.)
  *
  * `libs` are the chunks named by `meta.libs`, in declaration order; nothing
  * here knows which libraries exist, so adding one needs no host change.
@@ -387,6 +389,11 @@ async function errorMessage(res: Response): Promise<string> {
  *
  * Wire format is `{ type, payload }`.
  *
+ * The frame owns the card's palette rather than taking it as a prop: it reads
+ * `readCardTheme()` off the live document at every point that matters (the
+ * bootstrap `<style>`, the `host:init` reply, and a `host:theme` push whenever
+ * `data-theme` changes), so no host can hand a card a stale one.
+ *
  * Host services (SPEC §3.6) are relayed here, never exposed to the card
  * directly: `card:llm` → `POST /api/llm` (SSE) → `host:llm:chunk` / `:done` /
  * `:error`, and `card:grade` → `POST /api/grade` → `host:grade:result`. The
@@ -407,7 +414,6 @@ export function CardFrame({
   js,
   sessionId,
   seed,
-  theme,
   onComplete,
   onError,
   onReady,
@@ -449,7 +455,6 @@ export function CardFrame({
     meta,
     sessionId,
     seed,
-    theme,
   });
   handlers.current = {
     onComplete,
@@ -459,7 +464,6 @@ export function CardFrame({
     meta,
     sessionId,
     seed,
-    theme,
   };
 
   // Assemble the frame document. Legacy html cards are pass-through; react
@@ -494,7 +498,10 @@ export function CardFrame({
             core,
             libs,
             js,
-            theme: handlers.current.theme,
+            // Read at build time, not at render time: a Paper ↔ Lamplight flip
+            // between mounting the session and finishing the chunk fetch must
+            // not bake the old palette into the document.
+            theme: readCardTheme(),
           }),
         });
       })
@@ -681,7 +688,9 @@ export function CardFrame({
           send("host:init", {
             sessionId: h.sessionId,
             seed: h.seed,
-            theme: h.theme,
+            // Fresh, not a snapshot: the reply can land a long way after the
+            // frame was assembled, and the theme may have flipped in between.
+            theme: readCardTheme(),
             meta: h.meta,
           });
           break;
@@ -721,12 +730,28 @@ export function CardFrame({
     }
 
     window.addEventListener("message", onMessage);
+
+    // `host:theme` (SPEC §3.4) — the mid-session half of the theme contract.
+    // The card's palette arrives once in `host:init`, so without this a card
+    // mounted before a Paper ↔ Lamplight flip would stay on the old palette
+    // until it was remounted. `data-theme` on <html> is the only thing that
+    // moves (theme.ts), and the host stylesheet has already recomputed by the
+    // time the observer runs, so `readCardTheme()` here reads the new values.
+    const themeWatch = new MutationObserver(() =>
+      send("host:theme", { theme: readCardTheme() }),
+    );
+    themeWatch.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+
     return () => {
       // Tearing down the frame orphans every in-flight service call: abort them
       // so no fetch outlives the card that asked for it.
       disposed = true;
       for (const controller of inFlight.values()) controller.abort();
       inFlight.clear();
+      themeWatch.disconnect();
       window.removeEventListener("message", onMessage);
     };
     // Rebind once per mounted card; `key` on this component forces a remount.

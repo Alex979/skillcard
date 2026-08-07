@@ -4,7 +4,6 @@ import { postReview } from "./api";
 import { CardFrame } from "./CardFrame";
 import { DeckMark } from "./DeckMark";
 import { nextDueWord } from "./deckView";
-import { readCardTheme } from "./theme";
 import { randomSeed, uid } from "../shared/uid";
 
 /** Phosphor-thin proportions, 20-unit box (see `.ico`). */
@@ -59,7 +58,6 @@ export function ReviewSession({
   // NB: not crypto.randomUUID() — that throws outside a secure context, which
   // blanked the whole app when opened over plain HTTP on the LAN. See uid.ts.
   const sessionId = useMemo(() => uid("s_"), []);
-  const theme = useMemo(() => readCardTheme(), []);
   const [index, setIndex] = useState(0);
   const [startedAt, setStartedAt] = useState(() => new Date().toISOString());
   const [error, setError] = useState<string | null>(null);
@@ -280,7 +278,6 @@ export function ReviewSession({
             js={card.js}
             sessionId={sessionId}
             seed={seed}
-            theme={theme}
             onComplete={onComplete}
             onError={onError}
           />

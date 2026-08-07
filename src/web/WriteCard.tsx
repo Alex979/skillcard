@@ -8,9 +8,15 @@ import type {
 import { CardFrame, type CardFramePhase } from "./CardFrame";
 import { archetypeTag } from "./deckView";
 import { fixCard, generateCard, keepCard, type GenerateEvents } from "./generateApi";
-import { readCardTheme } from "./theme";
 import { randomSeed, uid } from "../shared/uid";
-import { Icon, Pipeline, SPARKLE, WritingDesk, type PipeStatus } from "./WritingDesk";
+import {
+  Icon,
+  Pipeline,
+  SPARKLE,
+  WritingDesk,
+  type LeaveWarning,
+  type PipeStatus,
+} from "./WritingDesk";
 
 /**
  * Journey 1 (SPEC §6) on the writing desk (docs/design.md §6.4): describe a
@@ -37,6 +43,13 @@ const READY_TIMEOUT_MS = 5000;
 
 /** The separate, much looser budget for fetching/building the vendor chunks. */
 const RUNTIME_TIMEOUT_MS = 45000;
+
+/**
+ * Where the card stands with the disk. Keep is the only thing that writes one,
+ * and a `failed` that survives the error banner being dismissed is what keeps
+ * the Saving row from quietly reverting to "not started".
+ */
+type SaveState = "idle" | "saving" | "saved" | "failed";
 
 const SCHEDULING_TAG = {
   srs: "Spaced",
@@ -78,7 +91,13 @@ export function WriteCard({ deckId, deckTitle, onExit, onSaved }: Props) {
   const [brief, setBrief] = useState<CardBrief | null>(null);
   const [result, setResult] = useState<GenerateResult | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
+  /**
+   * The run ended badly. Kept rather than inferred from `error`, which the user
+   * can dismiss — the pipeline should not un-fail a stage because the banner
+   * was cleared, and a stage stuck on `live` spins forever.
+   */
+  const [runFailed, setRunFailed] = useState(false);
+  const [saveState, setSaveState] = useState<SaveState>("idle");
   const [showFix, setShowFix] = useState(false);
   const [complaint, setComplaint] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -89,7 +108,6 @@ export function WriteCard({ deckId, deckTitle, onExit, onSaved }: Props) {
   const [note, setNote] = useState<string | null>(null);
 
   const abort = useRef<AbortController | null>(null);
-  const theme = useMemo(() => readCardTheme(), []);
   const seed = useMemo(() => randomSeed(), [attempt]);
   const sessionId = useMemo(() => uid("preview_"), [attempt]);
 
@@ -123,7 +141,10 @@ export function WriteCard({ deckId, deckTitle, onExit, onSaved }: Props) {
       setShowFix(false);
       setAttempt((n) => n + 1);
     },
-    onError: setError,
+    onError: (message) => {
+      setError(message);
+      setRunFailed(true);
+    },
   };
 
   const start = useCallback(
@@ -132,6 +153,8 @@ export function WriteCard({ deckId, deckTitle, onExit, onSaved }: Props) {
       const controller = new AbortController();
       abort.current = controller;
       setError(null);
+      setRunFailed(false);
+      setSaveState("idle");
       setStages([]);
       setRunning(true);
       void run(events, controller.signal).finally(() => {
@@ -157,7 +180,7 @@ export function WriteCard({ deckId, deckTitle, onExit, onSaved }: Props) {
 
   const onKeep = async () => {
     if (!result) return;
-    setSaving(true);
+    setSaveState("saving");
     setError(null);
     try {
       const saved = await keepCard({
@@ -167,15 +190,41 @@ export function WriteCard({ deckId, deckTitle, onExit, onSaved }: Props) {
         source: result.source,
         userPrompt: prompt.trim(),
       });
+      setSaveState("saved");
       onSaved(saved.cardId);
     } catch (err) {
       setError((err as Error).message);
-    } finally {
-      setSaving(false);
+      setSaveState("failed");
     }
   };
 
+  const saving = saveState === "saving";
   const busy = running || saving;
+
+  /**
+   * A written card lives on this page and nowhere else until Keep writes it
+   * down, so leaving with one on screen throws it away — a different loss from
+   * abandoning a run, and worth saying so.
+   */
+  const leaveWarning: LeaveWarning | null = saving
+    ? {
+        title: "Stop saving?",
+        confirmLabel: "Stop and leave",
+        body: "The card is still being saved. Leaving now abandons the request — it may or may not have landed.",
+      }
+    : running
+      ? {
+          title: "Stop generating?",
+          confirmLabel: "Stop and leave",
+          body: "This card is still being written. Leaving abandons the run, and nothing has been saved.",
+        }
+      : result && saveState !== "saved"
+        ? {
+            title: "Discard this card?",
+            confirmLabel: "Discard and leave",
+            body: "This card has been written but not kept, so it exists only on this page. Leaving throws it away.",
+          }
+        : null;
 
   /**
    * Saving is the one stage the stream never narrates — `/api/generate` writes
@@ -186,18 +235,14 @@ export function WriteCard({ deckId, deckTitle, onExit, onSaved }: Props) {
   const override: Partial<Record<GenerateStage, PipeStatus>> = {};
   if (brief && !stages.some((s) => s.stage === "brief")) override.brief = "done";
   if (saving) override.save = "live";
+  else if (saveState === "failed") override.save = "failed";
 
   return (
     <WritingDesk
       backLabel={deckTitle}
       onExit={onExit}
-      busy={busy}
+      leaveWarning={leaveWarning}
       markSeed={deckId}
-      leaveBody={
-        saving
-          ? "The card is still being saved. Leaving now abandons the request — it may or may not have landed."
-          : "This card is still being written. Leaving abandons the run, and nothing has been saved."
-      }
       subtitle={
         <>
           Commission a card for <em>{deckTitle}</em>
@@ -295,11 +340,7 @@ export function WriteCard({ deckId, deckTitle, onExit, onSaved }: Props) {
         )}
 
         <div className="mt-7">
-          <Pipeline
-            stages={stages}
-            failed={error !== null && !running}
-            override={override}
-          />
+          <Pipeline stages={stages} failed={runFailed} override={override} />
         </div>
 
         {brief && <Brief brief={brief} />}
@@ -355,7 +396,6 @@ export function WriteCard({ deckId, deckTitle, onExit, onSaved }: Props) {
               js={result.js}
               sessionId={sessionId}
               seed={seed}
-              theme={theme}
               onReady={() => setReady("ready")}
               onPhase={setPhase}
               onComplete={(outcome) =>

@@ -7,7 +7,13 @@ import type {
 } from "../shared/types";
 import { archetypeTag } from "./deckView";
 import { generateDeck, type GenerateEvents } from "./generateApi";
-import { Icon, Pipeline, SPARKLE, WritingDesk } from "./WritingDesk";
+import {
+  Icon,
+  Pipeline,
+  SPARKLE,
+  WritingDesk,
+  type LeaveWarning,
+} from "./WritingDesk";
 
 /**
  * Journey 2 (SPEC §6) on the writing desk (docs/design.md §6.4): a goal in, a
@@ -21,6 +27,13 @@ import { Icon, Pipeline, SPARKLE, WritingDesk } from "./WritingDesk";
  */
 
 type Row = DeckCardProgress;
+
+/** What the build glyph means, for anyone who cannot see it. */
+const ROW_STATUS_TEXT: Record<Row["status"], string> = {
+  start: "being written",
+  ok: "written",
+  failed: "failed",
+};
 
 interface Props {
   onExit: () => void;
@@ -37,6 +50,12 @@ export function WriteDeck({ onExit, onBuilt }: Props) {
   const [rows, setRows] = useState<Row[]>([]);
   const [summary, setSummary] = useState<DeckBuildSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /**
+   * The run ended badly. Kept rather than inferred from `error`, which the user
+   * can dismiss — dismissing it should not set the planning stage spinning
+   * again on a page where nothing is happening.
+   */
+  const [runFailed, setRunFailed] = useState(false);
   const abort = useRef<AbortController | null>(null);
 
   useEffect(() => () => abort.current?.abort(), []);
@@ -46,6 +65,7 @@ export function WriteDeck({ onExit, onBuilt }: Props) {
     const controller = new AbortController();
     abort.current = controller;
     setError(null);
+    setRunFailed(false);
     setStages([]);
     setPlan(null);
     setRows([]);
@@ -72,7 +92,10 @@ export function WriteDeck({ onExit, onBuilt }: Props) {
         setSummary(done);
         onBuilt(done);
       },
-      onError: setError,
+      onError: (message) => {
+        setError(message);
+        setRunFailed(true);
+      },
     };
 
     void generateDeck(
@@ -90,17 +113,31 @@ export function WriteDeck({ onExit, onBuilt }: Props) {
   const planning = running && !plan;
   const built = rows.filter((r) => r.status !== "start").length;
 
+  /**
+   * Only a run in flight is worth asking about. Unlike a card, a deck is never
+   * left unsaved on the page: every card is written to disk the moment it
+   * passes, so once the build is over there is nothing here to lose.
+   */
+  const leaveWarning: LeaveWarning | null = !running
+    ? null
+    : plan
+      ? {
+          title: "Stop building?",
+          confirmLabel: "Stop and leave",
+          body: "This deck is still being built. Cards already written have been saved; the rest of the run is abandoned.",
+        }
+      : {
+          title: "Stop planning?",
+          confirmLabel: "Stop and leave",
+          body: "This deck is still being planned. Leaving abandons the run, and nothing has been saved.",
+        };
+
   return (
     <WritingDesk
       backLabel="Library"
       onExit={onExit}
-      busy={running}
+      leaveWarning={leaveWarning}
       markSeed={plan?.deckId || deckId.trim() || "new-deck"}
-      leaveBody={
-        plan
-          ? "This deck is still being built. Cards already written have been saved; the rest of the run is abandoned."
-          : "This deck is still being planned. Leaving abandons the run, and nothing has been saved."
-      }
       subtitle={<>Commission a deck from something you want to learn</>}
     >
       {/* left — the commission */}
@@ -163,7 +200,7 @@ export function WriteDeck({ onExit, onBuilt }: Props) {
         <div className="mt-7">
           <Pipeline
             stages={stages}
-            failed={error !== null && !running}
+            failed={runFailed}
             order={["brief"]}
             labels={{ brief: "Planning the deck" }}
           />
@@ -224,7 +261,14 @@ export function WriteDeck({ onExit, onBuilt }: Props) {
                           : "↻"}
                     </span>
                     <span className="min-w-0 flex-1">
-                      <span className="build-title block">{row.title}</span>
+                      <span className="build-title block">
+                        {row.title}
+                        {/* The glyph and its colour say this; nothing else did. */}
+                        <span className="sr-only">
+                          {" "}
+                          — {ROW_STATUS_TEXT[row.status]}
+                        </span>
+                      </span>
                       {row.error && (
                         <span className="build-error mt-1 block">
                           {row.error}
@@ -243,7 +287,9 @@ export function WriteDeck({ onExit, onBuilt }: Props) {
           </div>
         )}
 
-        <p className="proof-note mt-3">
+        {/* Already the running tally, so it is also the live region: its text
+            changes exactly when a card lands, and never in between. */}
+        <p className="proof-note mt-3" role="status">
           {summary ? (
             <>
               Saved {summary.saved} card{summary.saved === 1 ? "" : "s"} to

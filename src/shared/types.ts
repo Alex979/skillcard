@@ -87,10 +87,12 @@ export interface DeckSummary {
   cardCount: number;
   dueCount: number;
   /**
-   * When the earliest not-yet-due card comes due, ISO. Absent when nothing is
-   * scheduled ahead — either the deck has cards due now, or every card in it is
-   * `adhoc`. Derived from the same state rows the card summaries carry, so it
-   * costs nothing extra to report.
+   * When the earliest card that is *not* already due comes due, ISO. Absent
+   * only when no card is waiting: every card is due now, `adhoc`, or has never
+   * been scheduled. It is reported independently of {@link dueCount}, so a deck
+   * with one card due now and one due tomorrow carries both — the client
+   * decides which to show. Derived from the same state rows the card summaries
+   * carry, so it costs nothing extra to report.
    */
   nextDue?: string;
   cards: CardSummary[];
@@ -190,6 +192,17 @@ export interface HostInitPayload {
   seed: number;
   theme: Theme;
   meta: CardMeta;
+}
+
+/**
+ * `host:theme` — the palette again, because it changed (SPEC §3.4).
+ *
+ * Sent whenever the host flips Paper ↔ Lamplight under a mounted card, so the
+ * one-shot palette in `host:init` cannot go stale. Additive: a card that
+ * ignores it keeps the palette it was born with.
+ */
+export interface HostThemePayload {
+  theme: Theme;
 }
 
 /* ------------------------------------------------------------------ */

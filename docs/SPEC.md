@@ -169,11 +169,20 @@ interface Outcome {
 | Message | Payload | Purpose |
 |---|---|---|
 | `host:init` | `{ sessionId, seed, theme, meta }` | Session start. `seed` drives randomization; `theme` is a CSS-variable map |
+| `host:theme` | `{ theme }` | The palette again, because it changed. Sent whenever the host flips Paper ↔ Lamplight under a mounted card |
 | `host:llm:chunk` | `{ requestId, text }` | Streaming LLM output |
 | `host:llm:done` | `{ requestId }` | LLM call finished |
 | `host:llm:error` | `{ requestId, message }` | LLM call failed (incl. rate limit) |
 | `host:grade:result` | `{ requestId, verdict, feedback }` | Grading result: `verdict: "right" \| "close" \| "wrong"`, `feedback: string` |
 | `host:grade:error` | `{ requestId, message }` | Grading call failed, or the card is not permitted to use the service |
+
+`host:theme` is the only host→card message that is not a reply. The `--sc-*` map in
+`host:init` is a snapshot, and the user may flip the theme with a card open — so the
+host watches `data-theme` on its own `<html>` and re-sends the whole map on every
+change. Applying it is a straight overwrite of the same custom properties (the kit
+runtime does this for react cards), and it is **additive**: a card that only handles
+`host:init` keeps the palette it was born with, exactly as before. Unknown message
+types must be ignored in both directions, which is what makes that true.
 
 Both services are gated by `meta.json`: `card:llm` requires `llm.enabled`, `card:grade`
 requires `grading.rubric`. A card that asks for a service it was not granted gets the
@@ -208,7 +217,7 @@ The library a `format: "react"` card is written against — the only import besi
 - **Hooks** — `useCard()` (the card's handle on the host: `meta`, `seed`, a seeded `rand()`, `complete` / `progress` / `error`, and flags for which services were granted), `useLlm()` and `useGrade()`. These are the whole of a card's connection to the host: they speak §3.3 / §3.4 on its behalf, keyed by `requestId`, with aborts and stale chunks handled.
 - **Seeded randomness** — `mulberry32`, `shuffle`, `pick`, `randInt`, all taking `useCard().rand`, so a `randomized` card replays identically from the host seed.
 - **Components** — `CardShell`, `Button`, `Feedback`, `ChoiceGroup`, `RevealPanel`, `SelfGrade`, `CodeRunner`, `FreeResponse`, `LlmStream`. Pre-built, keyboard-accessible, and the reason one card looks like the next; `CodeRunner` and `FreeResponse` carry a whole archetype's interaction each.
-- **Theming** — plain CSS over the `--sc-*` token map the host sends in `host:init`. A card never hard-codes a colour, font, or radius.
+- **Theming** — plain CSS over the `--sc-*` token map the host sends in `host:init` and refreshes with `host:theme`. A card never hard-codes a colour, font, or radius, which is what lets it follow a Paper ↔ Lamplight flip mid-session without being told which theme it is in.
 
 **The kit is a documented API, not just shared code.** Every export carries JSDoc and an entry in `src/kit/manifest.ts` — name, kind, signature, one-line summary, and the file it is defined in. That manifest is the single source for both halves of what the generator knows about the kit (§6): the one-line catalogue rendered into the prompt, and the `view_component` tool that serves an export's full source on demand. Adding an export without adding it to the manifest means the generator never learns it exists.
 

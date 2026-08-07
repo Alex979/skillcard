@@ -77,6 +77,15 @@ const CLASS: Record<PipeStatus, string> = {
   failed: "pipe-failed",
 };
 
+/** The same distinction the glyph and the colour make, in words. */
+const STATUS_TEXT: Record<PipeStatus, string> = {
+  pending: "not started",
+  live: "in progress",
+  done: "done",
+  retry: "retrying",
+  failed: "failed",
+};
+
 function Glyph({ status }: { status: PipeStatus }) {
   if (status === "done") {
     return (
@@ -123,23 +132,36 @@ export function Pipeline({
     });
   }
 
-  return (
-    <ol className="pipe">
-      {order.map((stage) => {
-        const entry = seen.get(stage);
-        let status: PipeStatus = entry?.status ?? "pending";
-        if (failed && (status === "live" || status === "retry")) {
-          status = "failed";
-        }
-        status = override?.[stage] ?? status;
+  const rows = order.map((stage) => {
+    const entry = seen.get(stage);
+    let status: PipeStatus = entry?.status ?? "pending";
+    if (failed && (status === "live" || status === "retry")) {
+      status = "failed";
+    }
+    status = override?.[stage] ?? status;
+    return { stage, entry, status, label: labels?.[stage] ?? STAGE_LABEL[stage] };
+  });
 
-        return (
+  /**
+   * What the live region says. Derived rather than remembered: the stages run
+   * in order, so the furthest-along row is always the one that just changed —
+   * and a string that only changes on a transition is a live region that only
+   * speaks on a transition.
+   */
+  const latest = [...rows].reverse().find((row) => row.status !== "pending");
+
+  return (
+    <>
+      <ol className="pipe">
+        {rows.map(({ stage, entry, status, label }) => (
           <li className={`pipe-item ${CLASS[status]}`} key={stage}>
             <span className="pipe-glyph" aria-hidden="true">
               <Glyph status={status} />
             </span>
             <span className="pipe-name">
-              {labels?.[stage] ?? STAGE_LABEL[stage]}
+              {label}
+              {/* The colour and the glyph say this; nothing else did. */}
+              <span className="sr-only"> — {STATUS_TEXT[status]}</span>
               {entry?.status === "retry" && status !== "done" && (
                 <span className="pipe-detail"> — failed checks, repairing</span>
               )}
@@ -148,9 +170,12 @@ export function Pipeline({
               )}
             </span>
           </li>
-        );
-      })}
-    </ol>
+        ))}
+      </ol>
+      <p className="sr-only" role="status">
+        {latest ? `${latest.label} — ${STATUS_TEXT[latest.status]}` : ""}
+      </p>
+    </>
   );
 }
 
@@ -158,14 +183,24 @@ export function Pipeline({
 /* The page                                                            */
 /* ------------------------------------------------------------------ */
 
+/** What leaving would cost, in the words the confirmation uses. */
+export interface LeaveWarning {
+  title: string;
+  body: ReactNode;
+  confirmLabel: string;
+}
+
 interface Props {
   /** Where the way back leads — the deck's own name, or the library. */
   backLabel: string;
   onExit: () => void;
-  /** A run is in flight; leaving is possible, but it is asked about first. */
-  busy: boolean;
-  /** What leaving mid-run actually costs, in plain words. */
-  leaveBody: ReactNode;
+  /**
+   * What leaving costs right now, or `null` when it costs nothing. Read live,
+   * not captured when the question is asked: a run that finishes (or fails)
+   * while the confirmation is up re-words it, so what is on screen is always
+   * what confirming would actually do.
+   */
+  leaveWarning: LeaveWarning | null;
   subtitle: ReactNode;
   /** Seeds the marginal stem — the deck being written for. */
   markSeed: string;
@@ -176,8 +211,7 @@ interface Props {
 export function WritingDesk({
   backLabel,
   onExit,
-  busy,
-  leaveBody,
+  leaveWarning,
   subtitle,
   markSeed,
   children,
@@ -185,10 +219,11 @@ export function WritingDesk({
   /**
    * Leaving mid-run used to be blocked outright, which left the only way out of
    * a stuck generation as a page reload. It is a question now instead — but
-   * still a question: the run is abandoned either way, so it is never silent.
+   * still a question: whatever is on the desk is abandoned either way, so it is
+   * never silent.
    */
   const [leaving, setLeaving] = useState(false);
-  const exit = () => (busy ? setLeaving(true) : onExit());
+  const exit = () => (leaveWarning ? setLeaving(true) : onExit());
 
   /**
    * The browser's back button asks the same question, through the same dialog.
@@ -202,19 +237,29 @@ export function WritingDesk({
     setLeaving(true);
     return false;
   }, []);
-  useLeaveGuard(busy ? askBeforeLeaving : null);
+  useLeaveGuard(leaveWarning ? askBeforeLeaving : null);
 
   const cancelLeaving = () => {
     pendingLeave.current = null;
     setLeaving(false);
   };
 
-  const confirmLeaving = () => {
+  const confirmLeaving = useCallback(() => {
     const proceed = pendingLeave.current;
     pendingLeave.current = null;
+    setLeaving(false);
     if (proceed) proceed();
     else onExit();
-  };
+  }, [onExit]);
+
+  /**
+   * The question can evaporate while it is on screen — a run that fails leaves
+   * nothing behind to lose. Answering it for the user is not a liberty: they
+   * asked to leave, and the only thing that was holding them is gone.
+   */
+  useEffect(() => {
+    if (leaving && !leaveWarning) confirmLeaving();
+  }, [leaving, leaveWarning, confirmLeaving]);
 
   // Escape is the way out too, exactly like the ← button. Suspended while the
   // confirmation is up, which has its own Escape (cancel) and would otherwise
@@ -223,12 +268,12 @@ export function WritingDesk({
     if (leaving) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (busy) setLeaving(true);
+      if (leaveWarning) setLeaving(true);
       else onExit();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [leaving, busy, onExit]);
+  }, [leaving, leaveWarning, onExit]);
 
   return (
     <>
@@ -255,13 +300,13 @@ export function WritingDesk({
         </div>
       </main>
 
-      {leaving && (
+      {leaving && leaveWarning && (
         <ConfirmDialog
-          title="Stop generating?"
-          confirmLabel="Stop and leave"
+          title={leaveWarning.title}
+          confirmLabel={leaveWarning.confirmLabel}
           onCancel={cancelLeaving}
           onConfirm={confirmLeaving}
-          body={leaveBody}
+          body={leaveWarning.body}
         />
       )}
     </>

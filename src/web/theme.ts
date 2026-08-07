@@ -2,8 +2,9 @@ import { useCallback, useEffect, useState } from "react";
 import type { Theme } from "../shared/types";
 
 /**
- * The `theme` handed to every card in `host:init` (SPEC §3.4): a small map of
- * CSS variable names to values. Cards are expected to consume these instead of
+ * The `theme` handed to every card in `host:init`, and again in `host:theme`
+ * whenever the host flips Paper ↔ Lamplight (SPEC §3.4): a small map of CSS
+ * variable names to values. Cards are expected to consume these instead of
  * hard-coding colors, so a deck looks like one product.
  *
  * The values are *derived* from the Tailwind `@theme` tokens in `styles.css`,

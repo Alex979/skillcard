@@ -7,8 +7,9 @@
  *
  *  1. **Only `var(--sc-*)` for colour, radius, type, shadow and motion.** The
  *     `:root` block is a fallback mirroring `src/web/theme.ts`; the real values
- *     arrive in `host:init` and are written onto `:root` as inline properties,
- *     which win. That is how a card follows a Paper ↔ Lamplight flip without
+ *     arrive in `host:init` — and again in `host:theme` every time the host
+ *     flips Paper ↔ Lamplight — and are written onto `:root` as inline
+ *     properties, which win. That is how a card follows a theme change without
  *     ever being told which theme it is in.
  *  2. **No Tailwind.** The card frame is an opaque origin, so there is no
  *     stylesheet for it to load — this string is it.
