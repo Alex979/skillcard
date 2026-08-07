@@ -41,6 +41,23 @@ app.use("*", async (c, next) => {
   c.header("Cache-Control", "no-store");
 });
 
+/**
+ * Let the card frame use the self-hosted fonts.
+ *
+ * A card renders in an `<iframe sandbox="allow-scripts">` — no
+ * `allow-same-origin`, so it is an opaque origin. Its `srcdoc` document still
+ * inherits this server's base URL, so the `@font-face` rules the kit injects
+ * (src/kit/runtime/styles.ts) resolve `/fonts/*.woff2` here; but font fetches
+ * are always CORS-mode, and an opaque origin sends `Origin: null`. Without
+ * this header the response is fetched and then thrown away, and every card
+ * quietly renders in system type. Mirrored for the dev server in
+ * `vite.config.ts`.
+ */
+app.use("/fonts/*", async (c, next) => {
+  await next();
+  c.header("Access-Control-Allow-Origin", "*");
+});
+
 app.route("/api", createApi(db, registry));
 
 // The `format: "react"` runtime: vendor chunks the host inlines into the card
