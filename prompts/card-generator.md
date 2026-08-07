@@ -139,11 +139,25 @@ your component mounts. Kit components are already styled by it. Your rules:
   the component is acceptable for a bigger custom layout; it may still only use
   tokens for colour.
 
-The tokens:
+The tokens, by what they are for:
 
-`--sc-bg` `--sc-surface` `--sc-surface-alt` `--sc-border` `--sc-fg` `--sc-muted`
-`--sc-accent` `--sc-accent-fg` `--sc-success` `--sc-danger` `--sc-radius`
-`--sc-font` `--sc-font-mono`
+| Group | Tokens |
+|---|---|
+| Paper and ink | `--sc-bg` (the page), `--sc-surface` (a raised panel), `--sc-surface-alt` (a recessed one), `--sc-fg` (body text), `--sc-muted` (secondary text) |
+| Rules | `--sc-border` (every resting edge), `--sc-border-strong` (the same edge on hover, or a heavier divider) |
+| Accent | `--sc-accent` (the ink: primary fills, focus rings, links), `--sc-accent-hover` (that fill on hover), `--sc-accent-fg` (text *on* an accent fill) |
+| Verdicts | `--sc-success`, `--sc-success-deep` (success as *text* — the plain one is a fill and is too light to read), `--sc-danger` |
+| Tints (opaque) | `--sc-tint-ink`, `--sc-tint-ink-hi`, `--sc-tint-moss`, `--sc-tint-moss-hi`, `--sc-tint-danger` — a colour mixed into the surface, for filling a row that is selected or graded. `-hi` is the stronger step. |
+| Washes (translucent) | `--sc-wash-ink`, `--sc-wash-moss`, `--sc-wash-danger` — the same idea over whatever is behind, for a banner or a callout that sits on the page rather than on a panel |
+| Radii | `--sc-radius` (panels, cards), `--sc-radius-row` (rows, inputs, banners), `--sc-radius-btn` (buttons) |
+| Depth | `--sc-shadow-btn` (a resting primary button), `--sc-press` and `--sc-press-deep` (the inset letterpress impression on `:active`; the deep one for accent-filled controls) |
+| Type | `--sc-font-display` (Fraunces — titles and headings only), `--sc-font` (Work Sans — body, the default), `--sc-font-mono` (IBM Plex Mono — labels, eyebrows, keycaps, code) |
+| Motion | `--sc-ease` (the one easing curve), `--sc-dur` (state changes, 180ms), `--sc-dur-press` (the press, 120ms) |
+
+Two habits that keep a card looking like the rest of the app: set a heading in
+`--sc-font-display` and a small uppercase label in `--sc-font-mono`, and animate with
+`transition: background-color var(--sc-dur) var(--sc-ease)` rather than a duration you
+picked yourself.
 
 ---
 

@@ -7,11 +7,17 @@
  * never disappear because someone left a trailing comma in it.
  */
 import { afterAll, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { humanizeDeckId, readDeckMeta, writeDeckMeta } from "./decks";
+import {
+  CardRegistry,
+  humanizeDeckId,
+  readDeckMeta,
+  writeDeckMeta,
+} from "./decks";
 
 const root = mkdtempSync(join(tmpdir(), "skillcard-decks-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -90,6 +96,25 @@ describe("writeDeckMeta", () => {
     deck("owned", '{"title":"Mine"}');
     expect(writeDeckMeta(root, "owned", { title: "Generated" })).toBe(false);
     expect(readDeckMeta(root, "owned")).toEqual({ title: "Mine" });
+  });
+
+  /**
+   * The generation path writes `deck.json` for a deck it has just built and the
+   * library reads it back through the registry. Writing against `PATHS.decks`
+   * while the registry reads its own `decksDir` lands the file where nothing
+   * looks for it, so the write target is pinned to the registry here.
+   */
+  test("a registry reads back what was written to its own decksDir", () => {
+    const registry = new CardRegistry(new Database(":memory:"), root);
+    expect(registry.decksDir).toBe(root);
+    writeDeckMeta(registry.decksDir, "generated", {
+      title: "Generated Deck",
+      description: "Written by the deck builder.",
+    });
+    expect(registry.deckMeta("generated")).toEqual({
+      title: "Generated Deck",
+      description: "Written by the deck builder.",
+    });
   });
 });
 

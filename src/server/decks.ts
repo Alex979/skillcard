@@ -268,8 +268,13 @@ export class CardRegistry {
 
   constructor(
     private db: Database,
-    /** Overrides `PATHS.decks`; tests point this at a throwaway tree. */
-    private decksDir: string = PATHS.decks,
+    /**
+     * Overrides `PATHS.decks`; tests point this at a throwaway tree. Readable
+     * so that code which *writes* into the tree (the deck generator naming a
+     * new deck) can write where this registry will look, rather than where
+     * `PATHS` happens to point.
+     */
+    readonly decksDir: string = PATHS.decks,
   ) {}
 
   /**

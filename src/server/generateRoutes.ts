@@ -11,7 +11,6 @@ import type {
 import type { CardRegistry } from "./decks";
 import { writeDeckMeta } from "./decks";
 import { describeError, LlmError } from "./llm";
-import { PATHS } from "./paths";
 import { normalizeBrief } from "./generate";
 import { mapPool } from "./pool";
 import { noopTrace, startTrace, type TraceSpan } from "./telemetry";
@@ -101,6 +100,38 @@ function modelMetadata(): Record<string, unknown> {
   };
 }
 
+/** Words whose trailing period ends a word, not a sentence. */
+const ABBREVIATIONS = new Set([
+  "e.g",
+  "i.e",
+  "etc",
+  "vs",
+  "cf",
+  "al",
+  "approx",
+  "dr",
+  "mr",
+  "mrs",
+  "ms",
+  "prof",
+  "sr",
+  "jr",
+  "st",
+  "fig",
+  "no",
+  "vol",
+  "ch",
+]);
+
+/** Whether the `.`/`!`/`?` at `at` is a real sentence boundary. */
+function endsSentence(text: string, at: number): boolean {
+  if (text[at] !== ".") return true;
+  const word = text.slice(0, at).match(/[A-Za-z.]+$/)?.[0] ?? "";
+  // A lone letter is an initial ("J. Knuth"), not a one-letter sentence.
+  if (word.length <= 1) return false;
+  return !ABBREVIATIONS.has(word.toLowerCase().replace(/^\.+/, ""));
+}
+
 /**
  * The deck's one-line description, taken from the orchestrator's rationale.
  *
@@ -108,10 +139,22 @@ function modelMetadata(): Record<string, unknown> {
  * library shows a single line of marginalia under a title, so only the first
  * sentence is kept — and only if it is short enough to read as a subtitle
  * rather than a paragraph.
+ *
+ * The cut is abbreviation-aware because the model writes like a person: a plain
+ * "up to the first period" rule turns "Cards 1-3 cover vectors, e.g. dot
+ * products." into "Cards 1-3 cover vectors, e.g.", and `deck.json` is written
+ * once and never rewritten, so that truncation would be permanent.
  */
-function deckDescription(rationale: string): string | undefined {
-  const first = rationale.trim().match(/^[\s\S]*?[.!?](?=\s|$)/)?.[0];
-  const line = (first ?? rationale).trim();
+export function deckDescription(rationale: string): string | undefined {
+  const text = rationale.trim();
+  let line = text;
+  for (const match of text.matchAll(/[.!?](?=\s|$)/g)) {
+    if (endsSentence(text, match.index)) {
+      line = text.slice(0, match.index + 1);
+      break;
+    }
+  }
+  line = line.trim();
   return line.length > 0 && line.length <= 200 ? line : undefined;
 }
 
@@ -506,7 +549,7 @@ export function createGenerateApi(registry: CardRegistry) {
           // over an existing file — a title edited by hand outranks this.
           if (results.some((r) => r.status === "ok")) {
             const description = deckDescription(plan.rationale);
-            writeDeckMeta(PATHS.decks, plan.deckId, {
+            writeDeckMeta(registry.decksDir, plan.deckId, {
               title: plan.deckTitle,
               ...(description ? { description } : {}),
             });
