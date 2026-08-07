@@ -9,7 +9,9 @@ import type {
   StageEvent,
 } from "../shared/types";
 import type { CardRegistry } from "./decks";
+import { writeDeckMeta } from "./decks";
 import { describeError, LlmError } from "./llm";
+import { PATHS } from "./paths";
 import { normalizeBrief } from "./generate";
 import { mapPool } from "./pool";
 import { noopTrace, startTrace, type TraceSpan } from "./telemetry";
@@ -41,7 +43,9 @@ import {
 type Send = (event: string, data: unknown) => Promise<void>;
 
 /** Serialized writer: concurrent deck workers must not interleave SSE frames. */
-function sender(write: (frame: { event: string; data: string }) => Promise<void>): Send {
+function sender(
+  write: (frame: { event: string; data: string }) => Promise<void>,
+): Send {
   let queue: Promise<void> = Promise.resolve();
   return (event, data) => {
     queue = queue.then(() => write({ event, data: JSON.stringify(data) }));
@@ -68,7 +72,11 @@ async function withHeartbeat<T>(send: Send, run: () => Promise<T>): Promise<T> {
 
 function asString(value: unknown, field: string, max = 8000): string {
   if (typeof value !== "string" || value.trim().length === 0) {
-    throw new LlmError(400, "bad_request", `${field} must be a non-empty string`);
+    throw new LlmError(
+      400,
+      "bad_request",
+      `${field} must be a non-empty string`,
+    );
   }
   if (value.length > max) {
     throw new LlmError(413, "too_large", `${field} exceeds ${max} characters`);
@@ -91,6 +99,20 @@ function modelMetadata(): Record<string, unknown> {
     effort: generateEffort(),
     maxTokens: generateMaxTokens(),
   };
+}
+
+/**
+ * The deck's one-line description, taken from the orchestrator's rationale.
+ *
+ * The rationale is two or three sentences on how the deck is structured; the
+ * library shows a single line of marginalia under a title, so only the first
+ * sentence is kept — and only if it is short enough to read as a subtitle
+ * rather than a paragraph.
+ */
+function deckDescription(rationale: string): string | undefined {
+  const first = rationale.trim().match(/^[\s\S]*?[.!?](?=\s|$)/)?.[0];
+  const line = (first ?? rationale).trim();
+  return line.length > 0 && line.length <= 200 ? line : undefined;
 }
 
 function generatorFor(userPrompt: string, brief: CardBrief): CardGenerator {
@@ -225,8 +247,17 @@ export function createGenerateApi(registry: CardRegistry) {
       try {
         await withHeartbeat(send, async () => {
           await stage(send, { stage: "brief", status: "start" });
-          const brief = await writeBrief({ userPrompt, deckId, registry, trace });
-          await stage(send, { stage: "brief", status: "done", detail: brief.title });
+          const brief = await writeBrief({
+            userPrompt,
+            deckId,
+            registry,
+            trace,
+          });
+          await stage(send, {
+            stage: "brief",
+            status: "done",
+            detail: brief.title,
+          });
           await send("brief", { brief });
 
           const result = await implementAndCheck({
@@ -302,7 +333,10 @@ export function createGenerateApi(registry: CardRegistry) {
           });
           await send("result", result);
           trace.end({
-            output: { sourceChars: result.source.length, warnings: result.warnings },
+            output: {
+              sourceChars: result.source.length,
+              warnings: result.warnings,
+            },
           });
         });
       } catch (err) {
@@ -466,6 +500,17 @@ export function createGenerateApi(registry: CardRegistry) {
               await send("card", failed);
             }
           });
+
+          // Name the deck on disk, once it demonstrably *is* one. `deck.json`
+          // is what the library reads its title from, and it is never written
+          // over an existing file — a title edited by hand outranks this.
+          if (results.some((r) => r.status === "ok")) {
+            const description = deckDescription(plan.rationale);
+            writeDeckMeta(PATHS.decks, plan.deckId, {
+              title: plan.deckTitle,
+              ...(description ? { description } : {}),
+            });
+          }
 
           registry.refresh();
           results.sort((a, b) => a.index - b.index);

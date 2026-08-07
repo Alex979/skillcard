@@ -68,10 +68,31 @@ export interface CardSummary {
   due: boolean;
 }
 
+/**
+ * `decks/<id>/deck.json` — a deck's own metadata, written by the deck
+ * generator and hand-editable afterwards. Optional: a deck with no `deck.json`
+ * falls back to a humanized version of its directory name.
+ */
+export interface DeckMeta {
+  title: string;
+  /** One line on what the deck is for; shown as marginalia, never required. */
+  description?: string;
+}
+
 export interface DeckSummary {
   id: string;
+  /** From `deck.json`, or humanized from the id when there is none. */
+  title: string;
+  description?: string;
   cardCount: number;
   dueCount: number;
+  /**
+   * When the earliest not-yet-due card comes due, ISO. Absent when nothing is
+   * scheduled ahead — either the deck has cards due now, or every card in it is
+   * `adhoc`. Derived from the same state rows the card summaries carry, so it
+   * costs nothing extra to report.
+   */
+  nextDue?: string;
   cards: CardSummary[];
 }
 

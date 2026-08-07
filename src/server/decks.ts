@@ -1,9 +1,16 @@
-import { readdirSync, readFileSync, existsSync, statSync } from "node:fs";
+import {
+  readdirSync,
+  readFileSync,
+  existsSync,
+  mkdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { basename, isAbsolute, join, relative } from "node:path";
 import type { Database } from "bun:sqlite";
-import type { CardMeta, Scheduling } from "../shared/types";
+import type { CardMeta, DeckMeta, Scheduling } from "../shared/types";
 import { PATHS } from "./paths";
 import { compileCard } from "./cardBuild";
 
@@ -74,6 +81,76 @@ export function readCard(
     path: relative(PATHS.root, dir).split("\\").join("/"),
     meta,
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* deck.json — the deck's own metadata                                 */
+/* ------------------------------------------------------------------ */
+
+/** `unity-game-dev-foundations` → `Unity game dev foundations`. */
+export function humanizeDeckId(deckId: string): string {
+  const words = deckId.replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim();
+  if (words.length === 0) return deckId;
+  return words[0]!.toUpperCase() + words.slice(1);
+}
+
+/**
+ * Read `decks/<deck>/deck.json`.
+ *
+ * The file is optional and entirely advisory: a deck with no `deck.json`, an
+ * unreadable one, or one carrying junk still lists — it just gets a title
+ * humanized from its directory name. Nothing about a deck's *cards* depends on
+ * it, so a malformed one must never cost the learner a deck.
+ *
+ * Read fresh on every call rather than cached at scan time, for the same reason
+ * `card.html` is: hand-editing a title should not need a restart, and the file
+ * is a few dozen bytes.
+ */
+export function readDeckMeta(decksDir: string, deckId: string): DeckMeta {
+  const fallback: DeckMeta = { title: humanizeDeckId(deckId) };
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(join(decksDir, deckId, "deck.json"), "utf8"));
+  } catch {
+    return fallback;
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return fallback;
+  }
+  const { title, description } = raw as Partial<DeckMeta>;
+  const meta: DeckMeta = {
+    title:
+      typeof title === "string" && title.trim().length > 0
+        ? title.trim()
+        : fallback.title,
+  };
+  if (typeof description === "string" && description.trim().length > 0) {
+    meta.description = description.trim();
+  }
+  return meta;
+}
+
+/**
+ * Write `decks/<deck>/deck.json` — but never over one that already exists.
+ *
+ * The generator names a deck once, when it creates it; a title the user has
+ * since edited by hand outranks anything a later build would write.
+ *
+ * @returns whether the file was written.
+ */
+export function writeDeckMeta(
+  decksDir: string,
+  deckId: string,
+  meta: DeckMeta,
+): boolean {
+  const dir = join(decksDir, deckId);
+  const file = join(dir, "deck.json");
+  if (existsSync(file)) return false;
+  const body: DeckMeta = { title: meta.title };
+  if (meta.description) body.description = meta.description;
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, `${JSON.stringify(body, null, 2)}\n`, "utf8");
+  return true;
 }
 
 /**
@@ -268,6 +345,11 @@ export class CardRegistry {
 
   deckIds(): string[] {
     return [...new Set(this.all().map((c) => c.deckId))].sort();
+  }
+
+  /** One deck's `deck.json`, or a title humanized from its id — see {@link readDeckMeta}. */
+  deckMeta(deckId: string): DeckMeta {
+    return readDeckMeta(this.decksDir, deckId);
   }
 
   private require(id: string): IndexedCard {
