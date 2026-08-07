@@ -1,14 +1,27 @@
 /**
  * `bun test src/web/router.test.ts`
  *
- * The router is two pure functions and a `hashchange` listener. The listener
- * needs a browser; the two functions are where the bugs would be — a route that
- * formats to something it cannot parse back leaves the back button walking to
- * the wrong screen, silently, and a deck id with a slash or a space in it is
- * exactly the kind of thing that only breaks in the field.
+ * The router is two pure functions and a `hashchange` listener. The two
+ * functions are where the obvious bugs would be — a route that formats to
+ * something it cannot parse back leaves the back button walking to the wrong
+ * screen, silently, and a deck id with a slash or a space in it is exactly the
+ * kind of thing that only breaks in the field.
+ *
+ * The listener needs a history stack rather than a browser, which is why it is
+ * built by `createHashListener` around a {@link HistoryLike}: the bug it is
+ * written against was not visible on screen at all, only in the entries left
+ * behind afterwards.
  */
 import { describe, expect, test } from "bun:test";
-import { formatRoute, LIBRARY, parseRoute, type Route } from "./router";
+import {
+  createHashListener,
+  formatRoute,
+  installGuard,
+  LIBRARY,
+  parseRoute,
+  type HistoryLike,
+  type Route,
+} from "./router";
 
 const ROUTES: Route[] = [
   LIBRARY,
@@ -106,5 +119,174 @@ describe("parseRoute / formatRoute", () => {
     for (const route of ROUTES) {
       expect(formatRoute(route).startsWith("#/")).toBe(true);
     }
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Holding a traversal                                                 */
+/* ------------------------------------------------------------------ */
+
+/** Everything `installGuard` touches on the window. Bun's runtime has no DOM. */
+const unloadEvents: string[] = [];
+Object.defineProperty(globalThis, "window", {
+  configurable: true,
+  value: {
+    addEventListener: (type: string) => unloadEvents.push(`+${type}`),
+    removeEventListener: (type: string) => unloadEvents.push(`-${type}`),
+  },
+});
+
+/**
+ * A history stack with just enough behaviour to show what a held-then-answered
+ * traversal leaves behind. `back()` fires the listener exactly when a browser
+ * would: when the *hash* changed, which is what made the old duplicate entry a
+ * dead button rather than a cosmetic wart.
+ */
+class Stack implements HistoryLike {
+  entries: string[];
+  index: number;
+  /** A back press that walked off the end — out of the app entirely. */
+  left = false;
+  onHashChange: () => void = () => {};
+
+  constructor(...entries: string[]) {
+    this.entries = entries;
+    this.index = entries.length - 1;
+  }
+
+  get url(): string {
+    return this.entries[this.index]!;
+  }
+
+  pushState(_data: unknown, _unused: string, url: string): void {
+    this.entries = [...this.entries.slice(0, this.index + 1), url];
+    this.index = this.entries.length - 1;
+  }
+
+  replaceState(_data: unknown, _unused: string, url: string): void {
+    this.entries[this.index] = url;
+  }
+
+  back(): void {
+    if (this.index === 0) {
+      this.left = true;
+      return;
+    }
+    const from = this.url;
+    this.index -= 1;
+    if (this.url !== from) this.onHashChange();
+  }
+}
+
+/** A stack, wired to a listener, with the route it is currently showing. */
+function desk(...entries: string[]) {
+  const hist = new Stack(...entries);
+  let showing = parseRoute(hist.url);
+  hist.onHashChange = createHashListener({
+    target: () => parseRoute(hist.url),
+    here: () => showing,
+    commit: (route) => {
+      showing = route;
+    },
+    hist,
+  });
+  return { hist, showing: () => showing };
+}
+
+const WRITE_DECK: Route = { kind: "write-deck" };
+
+describe("the leave guard and the history stack", () => {
+  test("an unguarded back press is applied as it stands", () => {
+    const { hist, showing } = desk("#/", "#/new-deck");
+    hist.back();
+    expect(showing()).toEqual(LIBRARY);
+    expect(hist.entries).toEqual(["#/", "#/new-deck"]);
+    expect(hist.index).toBe(0);
+  });
+
+  test("a held back press leaves the screen and the address together", () => {
+    const { hist, showing } = desk("#/", "#/new-deck");
+    const release = installGuard(() => false);
+    try {
+      hist.back();
+      expect(showing()).toEqual(WRITE_DECK);
+      expect(hist.url).toBe("#/new-deck");
+    } finally {
+      release();
+    }
+  });
+
+  test("answering yes leaves one back press between here and the way out", () => {
+    const { hist, showing } = desk("#/", "#/new-deck");
+    let asked = 0;
+    let pending: (() => void) | null = null;
+    const release = installGuard((proceed) => {
+      asked += 1;
+      pending = proceed;
+      return false;
+    });
+    try {
+      hist.back();
+      pending!();
+
+      expect(showing()).toEqual(LIBRARY);
+      expect(hist.url).toBe("#/");
+      // The bug: this used to be ["#/", "#/"] with the cursor on the second,
+      // so the next back press moved between two identical fragments — no
+      // `hashchange`, nothing on screen, a button that did nothing.
+      expect(hist.entries).toEqual(["#/", "#/new-deck"]);
+      expect(hist.index).toBe(0);
+      // The hop the user already authorised is not a fresh question.
+      expect(asked).toBe(1);
+
+      hist.back();
+      expect(hist.left).toBe(true);
+    } finally {
+      release();
+    }
+  });
+
+  test("answering yes twice does not walk the stack twice", () => {
+    const { hist } = desk("#/", "#/new-deck");
+    let pending: (() => void) | null = null;
+    const release = installGuard((proceed) => {
+      pending = proceed;
+      return false;
+    });
+    try {
+      hist.back();
+      pending!();
+      pending!();
+      expect(hist.index).toBe(0);
+      expect(hist.left).toBe(false);
+    } finally {
+      release();
+    }
+  });
+
+  test("answering no leaves the next back press to ask again", () => {
+    const { hist, showing } = desk("#/", "#/new-deck");
+    let asked = 0;
+    const release = installGuard(() => {
+      asked += 1;
+      return false;
+    });
+    try {
+      hist.back();
+      hist.back();
+      expect(asked).toBe(2);
+      expect(showing()).toEqual(WRITE_DECK);
+      expect(hist.url).toBe("#/new-deck");
+    } finally {
+      release();
+    }
+  });
+
+  test("a guard is a beforeunload warning for exactly as long as it is up", () => {
+    unloadEvents.length = 0;
+    const release = installGuard(() => true);
+    expect(unloadEvents).toEqual(["+beforeunload"]);
+    release();
+    expect(unloadEvents).toEqual(["+beforeunload", "-beforeunload"]);
   });
 });

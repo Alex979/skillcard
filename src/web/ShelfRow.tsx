@@ -32,6 +32,9 @@ export function ShelfRow({
   onReset,
 }: Props) {
   const canPractice = practicable(deck) > 0;
+  // A deck id is whatever the folder is called; the encoding is what makes it
+  // usable as an id attribute.
+  const listId = `cards-${encodeURIComponent(deck.id)}`;
 
   return (
     <div className="shelf-item">
@@ -59,6 +62,7 @@ export function ShelfRow({
             className={`btn btn-icon caret${expanded ? " caret-open" : ""}`}
             onClick={onToggle}
             aria-expanded={expanded}
+            aria-controls={listId}
             aria-label={expanded ? "Hide cards" : "Show cards"}
           >
             <svg className="ico" viewBox="0 0 20 20" aria-hidden="true">
@@ -69,7 +73,7 @@ export function ShelfRow({
       </div>
 
       {expanded && (
-        <div className="px-3 pb-3">
+        <div className="px-3 pb-3" id={listId}>
           <CardList
             deck={deck}
             busy={busy}

@@ -115,6 +115,83 @@ export type LeaveGuard = (proceed: () => void) => boolean;
 let guard: LeaveGuard | null = null;
 
 /**
+ * The slice of `history` the guarded-navigation dance needs, named so it can be
+ * simulated: what that dance is judged on is the shape of the stack it leaves
+ * behind, and a real browser will not let a test look at one.
+ */
+export interface HistoryLike {
+  pushState(data: unknown, unused: string, url: string): void;
+  replaceState(data: unknown, unused: string, url: string): void;
+  back(): void;
+}
+
+interface Traversal {
+  /** The route the address bar has just moved to. */
+  target: () => Route;
+  /** The route still on screen. */
+  here: () => Route;
+  commit: (route: Route) => void;
+  hist: HistoryLike;
+}
+
+/**
+ * The `hashchange` handler, minus the browser.
+ *
+ * Every `hashchange` is a *traversal* — `navigate` uses `pushState`, which
+ * fires nothing — so this is the only place the leave guard is consulted, and
+ * the only place the history stack needs repairing.
+ *
+ * Holding a traversal means putting the address bar back where it was, which
+ * costs a `pushState` on top of the entry the traversal landed on. Answering
+ * "yes" later therefore has to *undo that push* rather than rewrite the address
+ * in place: rewriting left `[#/, #/]` behind, where the next back press
+ * traverses to an identical fragment — `popstate` fires, `hashchange` does not,
+ * and the button appears dead. One `history.back()` retraces the push exactly,
+ * whatever the held traversal was: one step, several, or a forward.
+ */
+export function createHashListener({
+  target,
+  here,
+  commit,
+  hist,
+}: Traversal): () => void {
+  /** Set while the `back()` above is in flight — that hop is already answered. */
+  let resuming = false;
+
+  return () => {
+    const next = target();
+    const apply = () => {
+      // Normalises the address (and, on the guarded path, re-points it at the
+      // route the user actually asked for).
+      hist.replaceState(null, "", formatRoute(next));
+      commit(next);
+    };
+
+    if (resuming) {
+      resuming = false;
+      apply();
+      return;
+    }
+
+    if (guard) {
+      let held = false;
+      const proceed = () => {
+        if (!held) return;
+        held = false;
+        resuming = true;
+        hist.back();
+      };
+      if (!guard(proceed)) {
+        held = true;
+        hist.pushState(null, "", formatRoute(here()));
+        return;
+      }
+    }
+    apply();
+  };
+}
+
+/**
  * Go to a route. This is the deliberate path — a button was pressed — so it
  * never consults the leave guard; screens that need to ask ask first.
  */
@@ -139,20 +216,12 @@ export function useRoute(): Route {
   here.current = route;
 
   useEffect(() => {
-    const onHashChange = () => {
-      const next = parseRoute(location.hash);
-      const apply = () => {
-        // Normalises the address (and, on the guarded path, re-points it at the
-        // route the user actually asked for).
-        history.replaceState(null, "", formatRoute(next));
-        setRoute(next);
-      };
-      if (guard && !guard(apply)) {
-        history.pushState(null, "", formatRoute(here.current));
-        return;
-      }
-      apply();
-    };
+    const onHashChange = createHashListener({
+      target: () => parseRoute(location.hash),
+      here: () => here.current,
+      commit: setRoute,
+      hist: history,
+    });
 
     listeners.add(setRoute);
     window.addEventListener("hashchange", onHashChange);
@@ -165,13 +234,30 @@ export function useRoute(): Route {
   return route;
 }
 
+/**
+ * Reload and tab-close abandon a run just as thoroughly as a back press, and
+ * they are the two the guard cannot ask about itself — only the browser can.
+ * The wording is the browser's; this event has not carried a message of ours
+ * for years.
+ */
+function warnBeforeUnload(e: BeforeUnloadEvent): void {
+  e.preventDefault();
+  // Still what some browsers read to decide the event was cancelled at all.
+  e.returnValue = "";
+}
+
+/** Install `ask` as the leave guard; the returned function takes it back down. */
+export function installGuard(ask: LeaveGuard): () => void {
+  guard = ask;
+  window.addEventListener("beforeunload", warnBeforeUnload);
+  return () => {
+    if (guard !== ask) return;
+    guard = null;
+    window.removeEventListener("beforeunload", warnBeforeUnload);
+  };
+}
+
 /** Install `ask` as the leave guard while it is non-null. */
 export function useLeaveGuard(ask: LeaveGuard | null): void {
-  useEffect(() => {
-    if (!ask) return;
-    guard = ask;
-    return () => {
-      if (guard === ask) guard = null;
-    };
-  }, [ask]);
+  useEffect(() => (ask ? installGuard(ask) : undefined), [ask]);
 }

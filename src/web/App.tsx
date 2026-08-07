@@ -84,6 +84,28 @@ export function App() {
   }, [route, load]);
 
   /**
+   * A confirmation belongs to the screen it was opened on. The reset question
+   * only renders in the library branch, so leaving with one up used to park it
+   * in state and re-raise it, unasked, on the next visit.
+   */
+  useEffect(() => {
+    if (route.kind !== "library") setResetting(null);
+  }, [route]);
+
+  /**
+   * A screen change replaces everything under the masthead, and the control
+   * that was pressed goes with it — leaving focus on `<body>`, so the next Tab
+   * starts at the top of the document and a screen reader is told nothing
+   * happened. The frame takes focus instead, but only when it was genuinely
+   * dropped: the writing desk focuses its own first field on arrival, and that
+   * is a better answer than this one.
+   */
+  const frame = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (document.activeElement === document.body) frame.current?.focus();
+  }, [routeKey]);
+
+  /**
    * Put a session behind a session route that has none — a reload, a deep link,
    * or a forward button back into one. The queue is re-fetched rather than
    * restored: the position is gone, and a fresh queue of what is due *now* is
@@ -298,11 +320,10 @@ export function App() {
           <Library
             decks={decks}
             scanErrors={scanErrors}
-            error={error ?? deckError}
-            onDismissError={() => {
-              setError(null);
-              setDeckError(null);
-            }}
+            error={error}
+            onDismissError={() => setError(null)}
+            deckError={deckError}
+            onRetry={load}
             busy={busy}
             onNewDeck={() => navigate({ kind: "write-deck" })}
             onNewCard={(deckId) => navigate({ kind: "write-card", deckId })}
@@ -317,5 +338,9 @@ export function App() {
     );
   }
 
-  return <div className="app-frame">{view}</div>;
+  return (
+    <div className="app-frame" ref={frame} tabIndex={-1}>
+      {view}
+    </div>
+  );
 }

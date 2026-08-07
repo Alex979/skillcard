@@ -10,8 +10,12 @@ interface Props {
   decks: DeckSummary[] | null;
   /** Cards the registry could not read or compile — shown, never hidden. */
   scanErrors: string[];
+  /** An action failed. Dismissible: the desk it happened on is still there. */
   error: string | null;
   onDismissError: () => void;
+  /** The deck list itself could not be read — not dismissible, only retryable. */
+  deckError: string | null;
+  onRetry: () => void;
   /** The deck id something is currently in flight for, if any. */
   busy: string | null;
   onNewDeck: () => void;
@@ -74,6 +78,8 @@ export function Library({
   scanErrors,
   error,
   onDismissError,
+  deckError,
+  onRetry,
   busy,
   onNewDeck,
   onNewCard,
@@ -95,15 +101,29 @@ export function Library({
   const shelf = decks?.filter((d) => d.dueCount === 0) ?? [];
   const totalDue = desk.reduce((n, d) => n + d.dueCount, 0);
 
+  /**
+   * A refresh failed on top of a list we already have. That is a banner, not a
+   * failure state: what is underneath is real, only a little old.
+   */
+  const staleList = deckError !== null && decks !== null;
+
   return (
     <div className="flex flex-col gap-6">
-      {(error || scanErrors.length > 0) && (
+      {(error || staleList || scanErrors.length > 0) && (
         <div className="flex flex-col gap-3">
           {error && (
             <div className="banner">
               <span>{error}</span>
               <button className="btn btn-sm btn-ghost" onClick={onDismissError}>
                 Dismiss
+              </button>
+            </div>
+          )}
+          {staleList && (
+            <div className="banner">
+              <span>{deckError}</span>
+              <button className="btn btn-sm btn-ghost" onClick={onRetry}>
+                Try again
               </button>
             </div>
           )}
@@ -123,7 +143,21 @@ export function Library({
       )}
 
       {decks === null ? (
-        <p className="text-muted">Loading…</p>
+        deckError ? (
+          // Nothing to lay out and no prospect of any: "Loading…" here was a
+          // spinner that never stopped.
+          <div className="flex flex-col items-start gap-3 py-6">
+            <p className="display-em text-[17px]">The desk could not be read.</p>
+            <p className="text-muted max-w-[56ch] text-[13.5px] leading-relaxed">
+              {deckError}
+            </p>
+            <button className="btn btn-sm mt-1" onClick={onRetry}>
+              Try again
+            </button>
+          </div>
+        ) : (
+          <p className="text-muted">Loading…</p>
+        )
       ) : (
         <>
           <section>

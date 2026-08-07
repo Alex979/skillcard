@@ -34,6 +34,9 @@ export function DeckCover({
   onReset,
 }: Props) {
   const canPractice = practicable(deck) > 0;
+  // A deck id is whatever the folder is called; the encoding is what makes it
+  // usable as an id attribute.
+  const listId = `cards-${encodeURIComponent(deck.id)}`;
 
   return (
     <article className="panel cover">
@@ -79,6 +82,7 @@ export function DeckCover({
           className={`btn btn-icon caret ml-auto${expanded ? " caret-open" : ""}`}
           onClick={onToggle}
           aria-expanded={expanded}
+          aria-controls={listId}
           aria-label={expanded ? "Hide cards" : "Show cards"}
         >
           <svg className="ico" viewBox="0 0 20 20" aria-hidden="true">
@@ -88,7 +92,7 @@ export function DeckCover({
       </div>
 
       {expanded && (
-        <div className="relative">
+        <div className="relative" id={listId}>
           <CardList
             deck={deck}
             busy={busy}

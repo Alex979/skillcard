@@ -26,10 +26,14 @@ export function ConfirmDialog({
     <Overlay title={title} size="sm" hideClose onClose={onCancel}>
       <div className="text-muted text-[14.5px] leading-relaxed">{body}</div>
       <div className="flex items-center justify-end gap-2">
-        <button className="btn btn-ghost" onClick={onCancel}>
+        {/* Cancel holds the focus, not the confirm: both questions this asks
+            are irreversible, and Escape-then-Enter (or Enter alone, on a
+            dialog that has only just appeared) must not be a way to answer
+            yes to something nobody has read yet. */}
+        <button className="btn btn-ghost" onClick={onCancel} autoFocus>
           Cancel
         </button>
-        <button className="btn btn-danger" onClick={onConfirm} autoFocus>
+        <button className="btn btn-danger" onClick={onConfirm}>
           {confirmLabel}
         </button>
       </div>

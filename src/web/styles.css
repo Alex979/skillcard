@@ -480,6 +480,17 @@
     background: var(--color-bg);
   }
 
+  /**
+   * Focus the app moved rather than the user: the frame catches it on a screen
+   * change, a modal sheet catches it on open (`App.tsx`, `Overlay.tsx`). Both
+   * are the whole of what just appeared, and an outline drawn round the whole
+   * of it says nothing the change of scene has not already said.
+   */
+  .app-frame:focus-visible,
+  .panel[tabindex]:focus-visible {
+    outline: none;
+  }
+
   @media (min-width: 640px) {
     .app-frame {
       max-width: 1440px;
