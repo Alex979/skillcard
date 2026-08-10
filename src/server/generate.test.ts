@@ -21,7 +21,6 @@ import {
 import { wireUsage } from "./llm";
 import { PATHS } from "./paths";
 import { renderComponentCatalogue, viewKitSource } from "./prompts";
-import { usageDetails, type TraceSpan } from "./telemetry";
 import { KIT_MANIFEST } from "../kit/manifest";
 import * as kit from "../kit/index";
 import type { CardBrief, CardGenerator, CardMeta } from "../shared/types";
@@ -478,19 +477,12 @@ describe("token usage normalization", () => {
     inputTokenDetails: { cacheReadTokens: 600, cacheWriteTokens: 300 },
   };
 
-  test("the wire event and the trace agree with no noCacheTokens", () => {
-    // Both used to read the same object and report a different input count:
-    // 1000 on the wire (cache inclusive) against 100 in the trace.
+  test("the cache-inclusive total is not reported as fresh input", () => {
+    // This used to read 1000 (cache inclusive) rather than the 100 tokens the
+    // request actually paid full price for.
     expect(wireUsage(usage as never)).toEqual({
       input_tokens: 100,
       output_tokens: 50,
-      cache_read_input_tokens: 600,
-      cache_creation_input_tokens: 300,
-    });
-    expect(usageDetails(usage)).toEqual({
-      input: 100,
-      output: 50,
-      total: 150,
       cache_read_input_tokens: 600,
       cache_creation_input_tokens: 300,
     });
@@ -502,13 +494,11 @@ describe("token usage normalization", () => {
       inputTokenDetails: { ...usage.inputTokenDetails, noCacheTokens: 120 },
     };
     expect(wireUsage(exact as never)).toMatchObject({ input_tokens: 120 });
-    expect(usageDetails(exact)).toMatchObject({ input: 120, total: 170 });
   });
 
   test("the provider's own object still goes to the card untouched", () => {
     const raw = { input_tokens: 7, output_tokens: 3 };
     expect(wireUsage({ ...usage, raw } as never)).toBe(raw);
-    expect(usageDetails(raw)).toEqual({ input: 7, output: 3, total: 10 });
   });
 });
 
@@ -647,66 +637,26 @@ describe("viewKitSource", () => {
 });
 
 describe("viewComponentTool", () => {
-  /** A TraceSpan that records what was traced, instead of exporting it. */
-  function recorder() {
-    const children: Array<{ name: string; input: unknown; end?: unknown }> = [];
-    const span: TraceSpan = {
-      child(name, attributes) {
-        const entry = { name, input: attributes?.input };
-        children.push(entry);
-        return {
-          ...span,
-          end: (ended) => {
-            (entry as { end?: unknown }).end = ended;
-          },
-        };
-      },
-      generation: () => span,
-      update: () => {},
-      fail: () => {},
-      end: () => {},
-      activate: (fn) => fn(),
-    };
-    return { span, children };
-  }
-
   /** The executor is synchronous and returns a string; the SDK types allow more. */
-  async function run(span: TraceSpan, name: string): Promise<string> {
-    const result = await viewComponentTool(span).execute({ name }, {} as never);
+  async function run(name: string): Promise<string> {
+    const result = await viewComponentTool().execute({ name }, {} as never);
     expect(typeof result).toBe("string");
     return result as string;
   }
 
-  test("executing the tool returns the source and traces the lookup", async () => {
-    const { span, children } = recorder();
-    const output = await run(span, "Button");
+  // The lookup itself is no longer traced by hand — `@ai-sdk/otel` emits an
+  // `execute_tool view_component` span per call, with the arguments and the
+  // returned source on it. What is left to test is the executor's contract.
+  test("executing the tool returns the source", async () => {
+    const output = await run("Button");
 
     expect(output).toContain("// src/kit/components/Button.tsx");
     expect(output).toContain("export function Button");
-
-    expect(children).toHaveLength(1);
-    expect(children[0]!.name).toBe("view_component");
-    expect(children[0]!.input).toEqual({ name: "Button" });
-    const ended = children[0]!.end as {
-      output: string;
-      metadata: { ok: boolean; path: string; resolved: string; chars: number };
-    };
-    expect(ended.metadata.ok).toBe(true);
-    expect(ended.metadata.resolved).toBe("Button");
-    expect(ended.metadata.path).toBe("src/kit/components/Button.tsx");
-    expect(ended.metadata.chars).toBe(output.length);
   });
 
-  test("an unknown name is traced as a warning and answered, not thrown", async () => {
-    const { span, children } = recorder();
-    const output = await run(span, "Nope");
+  test("an unknown name is answered, not thrown", async () => {
+    const output = await run("Nope");
 
     expect(output).toContain("No kit export named");
-    const ended = children[0]!.end as {
-      level: string;
-      metadata: { ok: boolean; resolved: null; path: null };
-    };
-    expect(ended.level).toBe("WARNING");
-    expect(ended.metadata).toMatchObject({ ok: false, resolved: null, path: null });
   });
 });

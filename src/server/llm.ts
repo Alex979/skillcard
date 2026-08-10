@@ -13,7 +13,7 @@ import {
   type LanguageModelUsage,
   type ModelMessage,
 } from "ai";
-import { noopTrace, normalizeUsage, usageDetails, type TraceSpan } from "./telemetry";
+import { traced } from "./telemetry";
 
 /**
  * Model policy and Anthropic client for the `llm` and `grade` host services
@@ -216,18 +216,63 @@ export function hitTokenCap(
   return finishReason === "length" || rawFinishReason === "max_tokens";
 }
 
+/** Token counts, in the one shape this module agrees on. */
+export interface NormalizedUsage {
+  /** Uncached input tokens — *never* the cache-inclusive total. */
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+/**
+ * Normalize a usage object for {@link wireUsage}.
+ *
+ * Reads the AI SDK's normalized shape (camelCase, cache counts under
+ * `inputTokenDetails`) and falls back to Anthropic's raw snake_case one, so a
+ * `usage.raw` payload still measures correctly.
+ *
+ * `input` is the **uncached** count. The SDK's `inputTokens` is the total
+ * *including* cached tokens, so when `noCacheTokens` is missing the cache counts
+ * are subtracted back out rather than reported as fresh input — a cached
+ * 60k-token prompt is not 60k tokens of new input.
+ *
+ * Traces do not go through this: `@ai-sdk/otel` measures usage straight from the
+ * provider response, in more detail than this shape can carry.
+ */
+export function normalizeUsage(usage: unknown): NormalizedUsage {
+  const u = (usage ?? {}) as Record<string, unknown>;
+  const inputDetails = (u.inputTokenDetails ?? {}) as Record<string, unknown>;
+
+  const first = (...values: unknown[]): number => {
+    for (const value of values) {
+      if (typeof value === "number" && Number.isFinite(value)) return value;
+    }
+    return 0;
+  };
+
+  const cacheRead = first(inputDetails.cacheReadTokens, u.cache_read_input_tokens);
+  const cacheWrite = first(
+    inputDetails.cacheWriteTokens,
+    u.cache_creation_input_tokens,
+  );
+  const input = first(
+    inputDetails.noCacheTokens,
+    u.input_tokens,
+    typeof u.inputTokens === "number"
+      ? Math.max(0, u.inputTokens - cacheRead - cacheWrite)
+      : undefined,
+  );
+  const output = first(u.outputTokens, u.output_tokens);
+
+  return { input, output, cacheRead, cacheWrite };
+}
+
 /**
  * Usage in the shape cards have always seen on `/api/llm`'s `done` event. The
  * provider hands its own object back under `raw`; when a future version stops
  * doing that, the snake_case keys are rebuilt from the normalized counts so the
  * payload never silently changes shape.
- *
- * The counts come from {@link normalizeUsage} — the same normalizer the
- * Langfuse observation for this call uses. The wire event and the trace are
- * written from one usage object on adjacent lines, and they used to disagree
- * about it: this path reported `inputTokens` (cache *inclusive*) where the
- * trace reported the uncached remainder, so the same request measured two
- * different sizes depending on where you read it.
  */
 export function wireUsage(
   usage: LanguageModelUsage | undefined,
@@ -393,16 +438,9 @@ export async function gradeAnswer(opts: {
   enrich: boolean;
   answer: string;
   title?: string;
-  trace?: TraceSpan;
 }): Promise<GradeResult> {
   const model = getModel();
   const system = gradingSystemPrompt(opts.rubric, opts.enrich, opts.title);
-  const generation = (opts.trace ?? noopTrace).generation("grade-answer", {
-    model: modelId(),
-    input: { system, answer: opts.answer },
-    modelParameters: { maxTokens: capMaxTokens(DEFAULT_MAX_TOKENS) },
-    metadata: { enrich: opts.enrich, title: opts.title },
-  });
 
   const unparseable = (stopReason: string | null) =>
     new LlmError(
@@ -411,14 +449,14 @@ export async function gradeAnswer(opts: {
       `The grader did not return usable JSON (stop reason: ${stopReason}).`,
     );
 
-  let text: string;
-  let stopReason: string | null;
-  let usage: LanguageModelUsage | undefined;
-  try {
-    // Opens the ambient OTel context so the AI SDK's own spans nest under this
-    // observation rather than becoming detached roots; see TraceSpan.activate.
-    const response = await generation.activate(() =>
-      generateText({
+  // The model call describes itself — prompt, response, tokens, cost and stop
+  // reason all come from `@ai-sdk/otel`. This span exists only to name the call
+  // `grade-answer` and carry what the app knows and the SDK cannot.
+  const { text, stopReason } = await traced(
+    "grade-answer",
+    { enrich: opts.enrich, title: opts.title },
+    async (record) => {
+      const response = await generateText({
         model,
         maxOutputTokens: capMaxTokens(DEFAULT_MAX_TOKENS),
         instructions: system,
@@ -429,34 +467,22 @@ export async function gradeAnswer(opts: {
             content: `The learner's answer:\n\n<answer>\n${opts.answer}\n</answer>`,
           },
         ],
-      }),
-    );
-    text = response.text;
-    stopReason = stopReasonOf(response.finishReason, response.rawFinishReason);
-    usage = response.usage;
-  } catch (err) {
-    // The AI SDK parses the constrained output for us and raises this when the
-    // text is not JSON. It carries what the model did produce, so the trace is
-    // still complete and the failure keeps its own error code.
-    if (NoObjectGeneratedError.isInstance(err)) {
-      const reason = stopReasonOf(err.finishReason);
-      generation.end({
-        output: err.text ?? "",
-        usageDetails: usageDetails(err.usage),
-        metadata: { stopReason: reason },
+      }).catch((err: unknown) => {
+        // The AI SDK parses the constrained output for us and raises this when
+        // the text is not JSON. It carries what the model did produce, so the
+        // failure keeps its own error code rather than surfacing as a generic
+        // one.
+        if (NoObjectGeneratedError.isInstance(err)) {
+          throw unparseable(stopReasonOf(err.finishReason));
+        }
+        throw err;
       });
-      throw unparseable(reason);
-    }
-    generation.fail(err);
-    generation.end();
-    throw err;
-  }
 
-  generation.end({
-    output: text,
-    usageDetails: usageDetails(usage),
-    metadata: { stopReason },
-  });
+      const reason = stopReasonOf(response.finishReason, response.rawFinishReason);
+      record({ stopReason: reason });
+      return { text: response.text, stopReason: reason };
+    },
+  );
 
   let parsed: unknown;
   try {

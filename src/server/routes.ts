@@ -34,7 +34,7 @@ import {
 } from "./llm";
 import { createGenerateApi } from "./generateRoutes";
 import { mapPool } from "./pool";
-import { noopTrace, startTrace, usageDetails } from "./telemetry";
+import { traced } from "./telemetry";
 
 /**
  * Start the upstream streaming call and pull parts until it is demonstrably
@@ -167,8 +167,6 @@ export function createApi(db: Database, registry: CardRegistry) {
    */
   api.post("/llm", async (c) => {
     let primed: Awaited<ReturnType<typeof primeStream>>;
-    let trace = noopTrace;
-    let generation = noopTrace;
     try {
       let raw: unknown;
       try {
@@ -181,47 +179,35 @@ export function createApi(db: Database, registry: CardRegistry) {
       // `requestId` / `cardId` are the card's own correlation keys. The bridge
       // does not have to send them and the proxy does not require them — they
       // are read opportunistically so a trace can be tied back to a card.
+      //
+      // This span covers priming only, not the whole stream: the response is
+      // returned to Hono before the card has read a byte, so nothing here can
+      // wrap the full exchange. The AI SDK's own span does span it, and starts
+      // inside this one — so the correlation keys sit on its parent.
       const hints = (raw ?? {}) as { requestId?: unknown; cardId?: unknown };
-      trace = startTrace("llm-proxy", {
-        input: body.messages,
-        metadata: {
-          model: modelId(),
+      primed = await traced(
+        "llm-proxy",
+        {
           maxTokens: body.maxTokens,
           ...(typeof hints.requestId === "string"
             ? { requestId: hints.requestId }
             : {}),
           ...(typeof hints.cardId === "string" ? { cardId: hints.cardId } : {}),
         },
-      });
-      generation = trace.generation("llm-stream", {
-        model: modelId(),
-        input: { system: body.system, messages: body.messages },
-        modelParameters: { maxTokens: body.maxTokens },
-      });
-
-      // Opens the ambient OTel context just long enough for the AI SDK to
-      // create its own spans under this observation; see TraceSpan.activate.
-      primed = await generation.activate(() =>
-        primeStream({
-          model: getModel(),
-          maxOutputTokens: body.maxTokens,
-          ...(body.system ? { instructions: body.system } : {}),
-          messages: toModelMessages(body.messages),
-        }),
+        () =>
+          primeStream({
+            model: getModel(),
+            maxOutputTokens: body.maxTokens,
+            ...(body.system ? { instructions: body.system } : {}),
+            messages: toModelMessages(body.messages),
+          }),
       );
     } catch (err) {
       const { status, code, message } = describeError(err);
-      generation.fail(err);
-      generation.end();
-      trace.fail(err);
-      trace.end({ output: { error: code, message } });
       return c.json({ error: code, message }, status as 400);
     }
 
     return streamSSE(c, async (sse) => {
-      // Reassembled from the deltas for the trace only — the bytes going to the
-      // card are still forwarded chunk by chunk, untouched.
-      let text = "";
       try {
         let stopReason: string | null = null;
         let usage: Parameters<typeof wireUsage>[0];
@@ -229,7 +215,6 @@ export function createApi(db: Database, registry: CardRegistry) {
         const handle = async (part: TextStreamPart<ToolSet>) => {
           if (part.type === "error") throw part.error;
           if (part.type === "text-delta") {
-            text += part.text;
             await sse.writeSSE({
               event: "chunk",
               data: JSON.stringify({ text: part.text }),
@@ -260,18 +245,10 @@ export function createApi(db: Database, registry: CardRegistry) {
           }),
         });
 
-        generation.end({
-          output: text,
-          usageDetails: usageDetails(usage),
-          metadata: { stopReason },
-        });
-        trace.end({ output: { chars: text.length, stopReason } });
       } catch (err) {
+        // The model call's own span already recorded this; the card still needs
+        // to be told.
         const { code, message } = describeError(err);
-        generation.fail(err);
-        generation.end({ output: text });
-        trace.fail(err);
-        trace.end({ output: { error: code, message } });
         await sse.writeSSE({
           event: "error",
           data: JSON.stringify({ error: code, message }),
@@ -290,7 +267,6 @@ export function createApi(db: Database, registry: CardRegistry) {
    * prose. `grading.enrich` adds "say what the answer missed" to the prompt.
    */
   api.post("/grade", async (c) => {
-    let trace = noopTrace;
     try {
       let raw: unknown;
       try {
@@ -335,31 +311,27 @@ export function createApi(db: Database, registry: CardRegistry) {
         );
       }
 
-      trace = startTrace("grade", {
-        input: { cardId: card.id, answerChars: answer.length },
-        metadata: {
-          model: modelId(),
+      // `gradeAnswer` opens its own span; this one carries what the route
+      // knows and it does not — which card was being graded.
+      const result = await traced(
+        "grade",
+        {
+          cardId: card.id,
+          answerChars: answer.length,
           archetype: card.meta.archetype,
-          enrich: card.meta.grading?.enrich === true,
         },
-      });
+        () =>
+          gradeAnswer({
+            rubric,
+            enrich: card.meta.grading?.enrich === true,
+            answer,
+            title: card.meta.title,
+          }),
+      );
 
-      const result = await gradeAnswer({
-        rubric,
-        enrich: card.meta.grading?.enrich === true,
-        answer,
-        title: card.meta.title,
-        trace,
-      });
-
-      trace.end({
-        output: { verdict: result.verdict, feedback: result.feedback },
-      });
       return c.json({ ...result, cardId: card.id, model: modelId() });
     } catch (err) {
       const { status, code, message } = describeError(err);
-      trace.fail(err);
-      trace.end({ output: { error: code, message } });
       return c.json({ error: code, message }, status as 400);
     }
   });

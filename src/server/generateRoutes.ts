@@ -13,7 +13,7 @@ import { writeDeckMeta } from "./decks";
 import { describeError, LlmError } from "./llm";
 import { normalizeBrief } from "./generate";
 import { mapPool } from "./pool";
-import { noopTrace, startTrace, type TraceSpan } from "./telemetry";
+import { traced } from "./telemetry";
 import {
   buildAndCheckCard,
   generateEffort,
@@ -187,10 +187,8 @@ async function implementAndCheck(opts: {
   send?: Send;
   previousSource?: string;
   complaint?: string;
-  trace?: TraceSpan;
 }): Promise<BuiltCard> {
   const { brief, registry, send } = opts;
-  const trace = opts.trace ?? noopTrace;
   const warnings: string[] = [];
 
   if (send) await stage(send, { stage: "implementation", status: "start" });
@@ -199,16 +197,16 @@ async function implementAndCheck(opts: {
     registry,
     previousSource: opts.previousSource,
     complaint: opts.complaint,
-    trace,
   });
   if (send) await stage(send, { stage: "implementation", status: "done" });
 
   if (send) await stage(send, { stage: "checks", status: "start" });
   const meta = metaFromBrief(brief, generatorFor(opts.userPrompt, brief));
-  const checks = trace.child("static-checks", {
-    input: { sourceChars: source.length, archetype: brief.archetype },
-  });
-  let { problems, compiled } = await buildAndCheckCard(meta, source);
+  let { problems, compiled } = await traced(
+    "static-checks",
+    { sourceChars: source.length, archetype: brief.archetype },
+    () => buildAndCheckCard(meta, source),
+  );
 
   if (problems.length > 0) {
     const detail = problems.join("; ");
@@ -222,32 +220,21 @@ async function implementAndCheck(opts: {
         "The card failed these automated checks. Fix every one of them and " +
         "change nothing else:\n- " +
         problems.join("\n- "),
-      trace,
     });
-    ({ problems, compiled } = await buildAndCheckCard(meta, source));
+    ({ problems, compiled } = await traced(
+      "static-checks-recheck",
+      { sourceChars: source.length, archetype: brief.archetype },
+      () => buildAndCheckCard(meta, source),
+    ));
   }
 
   if (problems.length > 0 || !compiled) {
-    const failure = new LlmError(
+    throw new LlmError(
       422,
       "checks_failed",
       `The generated card still fails validation after one repair attempt: ${problems.join("; ")}`,
     );
-    checks.fail(failure);
-    checks.end({ output: { passed: false, problems, warnings } });
-    throw failure;
   }
-
-  checks.end({
-    output: {
-      passed: true,
-      problems: [],
-      warnings,
-      repaired: warnings.length > 0,
-      libs: compiled.libs,
-      jsChars: compiled.js.length,
-    },
-  });
 
   if (send) await stage(send, { stage: "checks", status: "done" });
   return {
@@ -283,48 +270,40 @@ export function createGenerateApi(registry: CardRegistry) {
 
     return streamSSE(c, async (sse) => {
       const send = sender((frame) => sse.writeSSE(frame));
-      const trace = startTrace("generate-card", {
-        input: { deckId, prompt: userPrompt },
-        metadata: modelMetadata(),
-      });
       try {
-        await withHeartbeat(send, async () => {
-          await stage(send, { stage: "brief", status: "start" });
-          const brief = await writeBrief({
-            userPrompt,
-            deckId,
-            registry,
-            trace,
-          });
-          await stage(send, {
-            stage: "brief",
-            status: "done",
-            detail: brief.title,
-          });
-          await send("brief", { brief });
+        await traced(
+          "generate-card",
+          { deckId, prompt: userPrompt, ...modelMetadata() },
+          (record) =>
+            withHeartbeat(send, async () => {
+              await stage(send, { stage: "brief", status: "start" });
+              const brief = await writeBrief({ userPrompt, deckId, registry });
+              await stage(send, {
+                stage: "brief",
+                status: "done",
+                detail: brief.title,
+              });
+              await send("brief", { brief });
 
-          const result = await implementAndCheck({
-            brief,
-            registry,
-            userPrompt,
-            send,
-            trace,
-          });
-          await send("result", result);
-          trace.end({
-            output: {
-              title: result.meta.title,
-              archetype: result.meta.archetype,
-              sourceChars: result.source.length,
-              libs: result.meta.libs ?? [],
-              warnings: result.warnings,
-            },
-          });
-        });
+              const result = await implementAndCheck({
+                brief,
+                registry,
+                userPrompt,
+                send,
+              });
+              await send("result", result);
+              record({
+                title: result.meta.title,
+                archetype: result.meta.archetype,
+                sourceChars: result.source.length,
+                libs: result.meta.libs ?? [],
+                warnings: result.warnings,
+              });
+            }),
+        );
       } catch (err) {
+        // The span already recorded the throw; this reports it to the client.
         const { code, message } = describeError(err);
-        trace.fail(err);
-        trace.end({ output: { error: code, message } });
         await send("error", { error: code, message });
       }
     });
@@ -354,38 +333,35 @@ export function createGenerateApi(registry: CardRegistry) {
 
     return streamSSE(c, async (sse) => {
       const send = sender((frame) => sse.writeSSE(frame));
-      const trace = startTrace("fix-card", {
-        input: {
-          title: brief.title,
-          complaint,
-          previousSourceChars: previousSource.length,
-        },
-        metadata: modelMetadata(),
-      });
       try {
-        await withHeartbeat(send, async () => {
-          await send("brief", { brief });
-          const result = await implementAndCheck({
-            brief,
-            registry,
-            userPrompt: complaint,
-            send,
-            previousSource,
+        await traced(
+          "fix-card",
+          {
+            title: brief.title,
             complaint,
-            trace,
-          });
-          await send("result", result);
-          trace.end({
-            output: {
-              sourceChars: result.source.length,
-              warnings: result.warnings,
-            },
-          });
-        });
+            previousSourceChars: previousSource.length,
+            ...modelMetadata(),
+          },
+          (record) =>
+            withHeartbeat(send, async () => {
+              await send("brief", { brief });
+              const result = await implementAndCheck({
+                brief,
+                registry,
+                userPrompt: complaint,
+                send,
+                previousSource,
+                complaint,
+              });
+              await send("result", result);
+              record({
+                sourceChars: result.source.length,
+                warnings: result.warnings,
+              });
+            }),
+        );
       } catch (err) {
         const { code, message } = describeError(err);
-        trace.fail(err);
-        trace.end({ output: { error: code, message } });
         await send("error", { error: code, message });
       }
     });
@@ -479,17 +455,20 @@ export function createGenerateApi(registry: CardRegistry) {
 
     return streamSSE(c, async (sse) => {
       const send = sender((frame) => sse.writeSSE(frame));
-      const trace = startTrace("generate-deck", {
-        input: { prompt: userPrompt, deckId: requestedDeckId ?? null },
-        metadata: modelMetadata(),
-      });
       try {
-        await withHeartbeat(send, async () => {
+        await traced(
+          "generate-deck",
+          {
+            prompt: userPrompt,
+            deckId: requestedDeckId ?? null,
+            ...modelMetadata(),
+          },
+          (record) =>
+        withHeartbeat(send, async () => {
           await stage(send, { stage: "brief", status: "start" });
           const plan = await planDeck({
             userPrompt,
             deckId: requestedDeckId,
-            trace,
           });
           await stage(send, {
             stage: "brief",
@@ -503,45 +482,51 @@ export function createGenerateApi(registry: CardRegistry) {
           await mapPool(plan.cards, 3, async (brief, index) => {
             await send("card", { index, title: brief.title, status: "start" });
             // One span per card, so a ten-card build reads as ten branches
-            // rather than ten interleaved generations.
-            const cardSpan = trace.child(`card ${index + 1}: ${brief.title}`, {
-              input: { brief },
-            });
-            try {
-              const built = await implementAndCheck({
-                brief,
-                registry,
-                userPrompt,
-                trace: cardSpan,
-              });
-              const saved = saveCard({
-                deckId: plan.deckId,
-                meta: built.meta,
-                source: built.source,
-                js: built.js,
-              });
-              const done: DeckCardResult = {
-                index,
-                title: brief.title,
-                status: "ok",
-                cardId: saved.cardId,
-              };
-              results.push(done);
-              cardSpan.end({ output: done });
-              await send("card", done);
-            } catch (err) {
-              const { message } = describeError(err);
-              const failed: DeckCardResult = {
-                index,
-                title: brief.title,
-                status: "failed",
-                error: message,
-              };
-              results.push(failed);
-              cardSpan.fail(err);
-              cardSpan.end({ output: failed });
-              await send("card", failed);
-            }
+            // rather than ten interleaved generations. These run concurrently;
+            // each gets its own active span for the duration of its own
+            // callback, so the branches do not cross.
+            await traced(
+              `card ${index + 1}: ${brief.title}`,
+              { brief },
+              async (record) => {
+                try {
+                  const built = await implementAndCheck({
+                    brief,
+                    registry,
+                    userPrompt,
+                  });
+                  const saved = saveCard({
+                    deckId: plan.deckId,
+                    meta: built.meta,
+                    source: built.source,
+                    js: built.js,
+                  });
+                  const done: DeckCardResult = {
+                    index,
+                    title: brief.title,
+                    status: "ok",
+                    cardId: saved.cardId,
+                  };
+                  results.push(done);
+                  record({ ...done });
+                  await send("card", done);
+                } catch (err) {
+                  // A failed card is a *result*, not a failed build — the deck
+                  // carries on. Recorded rather than re-thrown, so the span
+                  // shows what went wrong without aborting the fan-out.
+                  const { message } = describeError(err);
+                  const failed: DeckCardResult = {
+                    index,
+                    title: brief.title,
+                    status: "failed",
+                    error: message,
+                  };
+                  results.push(failed);
+                  record({ ...failed });
+                  await send("card", failed);
+                }
+              },
+            );
           });
 
           // Name the deck on disk, once it demonstrably *is* one. `deck.json`
@@ -564,12 +549,11 @@ export function createGenerateApi(registry: CardRegistry) {
             results,
           };
           await send("done", summary);
-          trace.end({ output: summary });
-        });
+          record(summary);
+        }),
+        );
       } catch (err) {
         const { code, message } = describeError(err);
-        trace.fail(err);
-        trace.end({ output: { error: code, message } });
         await send("error", { error: code, message });
       }
     });

@@ -35,7 +35,7 @@ import {
 import { loadPrompt, renderComponentCatalogue, viewKitSource } from "./prompts";
 import { validateMeta, type CardRegistry, type IndexedCard } from "./decks";
 import { CardCompileError, compileCard, type CompiledCard } from "./cardBuild";
-import { noopTrace, usageDetails, type TraceSpan } from "./telemetry";
+import { traced } from "./telemetry";
 
 /**
  * The two-stage generation pipeline (SPEC §6):
@@ -403,16 +403,10 @@ async function askForJson<T>(opts: {
   prompt: string;
   schema: Record<string, unknown>;
   what: string;
-  /** Observation name for this planning call, e.g. `brief-writer`. */
+  /** Span name for this planning call, e.g. `brief-writer`. */
   name: string;
-  trace?: TraceSpan;
 }): Promise<T> {
   const model = generateModelId();
-  const generation = (opts.trace ?? noopTrace).generation(opts.name, {
-    model,
-    input: opts.prompt,
-    modelParameters: { maxTokens: PLAN_MAX_TOKENS, effort: generateEffort() },
-  });
 
   const unusable = (truncated: boolean, stopReason: string | null) =>
     new LlmError(
@@ -425,16 +419,14 @@ async function askForJson<T>(opts: {
           `${stopReason}). Try again, or shorten the prompt.`,
     );
 
-  let text: string;
-  let stopReason: string | null;
-  let truncated: boolean;
-  let usage: LanguageModelUsage | undefined;
-  try {
-    // `activate` is what makes the AI SDK's own spans (`invoke_agent`, `chat`)
-    // land under this observation instead of as detached roots — see
-    // {@link TraceSpan.activate}.
-    const response = await generation.activate(() =>
-      sendWithParamFallbacks(model, (knobs) =>
+  // The prompt, response, tokens and cost are all recorded by `@ai-sdk/otel` on
+  // the spans it creates inside this one. What it cannot know is which stage of
+  // the pipeline this call is, which is the only reason this span exists.
+  const { text, stopReason, truncated } = await traced(
+    opts.name,
+    { effort: generateEffort() },
+    async (record) => {
+      const response = await sendWithParamFallbacks(model, (knobs) =>
         generateText({
           model: getModel(model),
           maxOutputTokens: PLAN_MAX_TOKENS,
@@ -446,32 +438,23 @@ async function askForJson<T>(opts: {
           messages: [{ role: "user", content: opts.prompt }],
           providerOptions: knobOptions(knobs),
         }),
-      ),
-    );
-    text = response.text;
-    stopReason = stopReasonOf(response.finishReason, response.rawFinishReason);
-    truncated = hitTokenCap(response.finishReason, response.rawFinishReason);
-    usage = response.usage;
-  } catch (err) {
-    if (NoObjectGeneratedError.isInstance(err)) {
-      const reason = stopReasonOf(err.finishReason);
-      generation.end({
-        output: err.text ?? "",
-        usageDetails: usageDetails(err.usage),
-        metadata: { stopReason: reason },
+      ).catch((err: unknown) => {
+        if (NoObjectGeneratedError.isInstance(err)) {
+          throw unusable(hitTokenCap(err.finishReason), stopReasonOf(err.finishReason));
+        }
+        throw err;
       });
-      throw unusable(hitTokenCap(err.finishReason), reason);
-    }
-    generation.fail(err);
-    generation.end();
-    throw err;
-  }
 
-  generation.end({
-    output: text,
-    usageDetails: usageDetails(usage),
-    metadata: { stopReason },
-  });
+      const reason = stopReasonOf(response.finishReason, response.rawFinishReason);
+      record({ stopReason: reason });
+      return {
+        text: response.text,
+        stopReason: reason,
+        truncated: hitTokenCap(response.finishReason, response.rawFinishReason),
+      };
+    },
+  );
+
   try {
     return JSON.parse(text) as T;
   } catch {
@@ -552,7 +535,6 @@ export async function writeBrief(opts: {
   userPrompt: string;
   deckId: string;
   registry: CardRegistry;
-  trace?: TraceSpan;
 }): Promise<CardBrief> {
   const prompt = loadPrompt("brief-writer", {
     userPrompt: opts.userPrompt,
@@ -564,7 +546,6 @@ export async function writeBrief(opts: {
     schema: BRIEF_SCHEMA,
     what: "brief writer",
     name: "brief-writer",
-    trace: opts.trace,
   });
   return normalizeBrief(raw);
 }
@@ -576,7 +557,6 @@ export async function writeBrief(opts: {
 export async function planDeck(opts: {
   userPrompt: string;
   deckId?: string;
-  trace?: TraceSpan;
 }): Promise<DeckPlan> {
   const prompt = loadPrompt("deck-orchestrator", {
     userPrompt: opts.userPrompt,
@@ -590,7 +570,6 @@ export async function planDeck(opts: {
     schema: DECK_PLAN_SCHEMA,
     what: "deck orchestrator",
     name: "deck-orchestrator",
-    trace: opts.trace,
   });
 
   const cards = Array.isArray(raw.cards) ? raw.cards : [];
@@ -888,12 +867,14 @@ const VIEW_COMPONENT_SCHEMA = {
  * thousand tokens; a guessed prop name costs a compile failure and a whole
  * repair round.
  *
- * `trace` is the implementation generation observation, closed over so each
- * lookup lands under the model call that asked for it. The executor never
- * throws — an unknown name comes back *as the tool result*, listing the valid
- * ones, so the model corrects itself on the next step.
+ * The executor never throws — an unknown name comes back *as the tool result*,
+ * listing the valid ones, so the model corrects itself on the next step.
+ *
+ * Lookups are not traced here: `@ai-sdk/otel` already emits an `execute_tool
+ * view_component` span per call, carrying the arguments and the returned source,
+ * under the step that asked for it.
  */
-export function viewComponentTool(trace: TraceSpan) {
+export function viewComponentTool() {
   return tool({
     description:
       "Read the full source of one @skillcard/kit export (component, hook or " +
@@ -902,21 +883,7 @@ export function viewComponentTool(trace: TraceSpan) {
     inputSchema: jsonSchema<{ name: string }>(
       VIEW_COMPONENT_SCHEMA as unknown as JSONSchema7,
     ),
-    execute: ({ name }) => {
-      const span = trace.child("view_component", { input: { name } });
-      const result = viewKitSource(name);
-      span.end({
-        output: result.text,
-        metadata: {
-          resolved: result.name ?? null,
-          path: result.path ?? null,
-          chars: result.text.length,
-          ok: result.ok,
-        },
-        ...(result.ok ? {} : { level: "WARNING" as const }),
-      });
-      return result.text;
-    },
+    execute: ({ name }) => viewKitSource(name).text,
   });
 }
 
@@ -934,7 +901,6 @@ export async function implementCard(opts: {
   /** The `card.tsx` being repaired, when this is a fix rather than a first pass. */
   previousSource?: string;
   complaint?: string;
-  trace?: TraceSpan;
 }): Promise<string> {
   const example = exampleFor(opts.registry, opts.brief.archetype);
   const prompt = loadPrompt("card-generator", {
@@ -947,35 +913,19 @@ export async function implementCard(opts: {
   });
 
   const model = generateModelId();
-  const generation = (opts.trace ?? noopTrace).generation(
+  const tools: ToolSet = { view_component: viewComponentTool() };
+
+  const { response, source, unextractable } = await traced(
     opts.previousSource ? "card-fix" : "card-implementation",
     {
-      model,
-      input: prompt,
-      modelParameters: {
-        maxTokens: implementationMaxTokens(),
-        effort: generateEffort(),
-      },
-      metadata: {
-        archetype: opts.brief.archetype,
-        exampleArchetype: example.archetype,
-        exampleFormat: example.format,
-        ...(opts.complaint ? { complaint: opts.complaint } : {}),
-      },
+      effort: generateEffort(),
+      archetype: opts.brief.archetype,
+      exampleArchetype: example.archetype,
+      exampleFormat: example.format,
+      ...(opts.complaint ? { complaint: opts.complaint } : {}),
     },
-  );
-
-  // One tool set for the whole call, so every lookup — including the ones a
-  // `sendWithParamFallbacks` retry repeats — hangs off this generation.
-  const tools: ToolSet = { view_component: viewComponentTool(generation) };
-
-  let response: ModelReply;
-  try {
-    // `activate` covers the whole call, stream consumption included, so the AI
-    // SDK's per-step `chat` spans and per-lookup `execute_tool` spans nest under
-    // this observation — that tree *is* the reason for the port.
-    response = await generation.activate(() =>
-      sendWithParamFallbacks(model, (knobs) =>
+    async (record) => {
+      const response: ModelReply = await sendWithParamFallbacks(model, (knobs) =>
         // Streamed, then reassembled: a card at full budget on a thinking model
         // is a long-running request, and those must be streamed. Nothing is
         // forwarded to the client — the caller wants the whole document.
@@ -990,40 +940,32 @@ export async function implementCard(opts: {
           // card.
           stopWhen: stepCountIs(MAX_IMPLEMENTATION_STEPS),
         }),
-      ),
-    );
-  } catch (err) {
-    generation.fail(err);
-    generation.end();
-    throw err;
-  }
+      );
+
+      // Extraction reports an unresolvable reply by throwing. It is caught so a
+      // failed extraction is still recorded on the span with the reply that
+      // caused it, rather than losing the span to the throw.
+      let source = "";
+      let unextractable: LlmError | null = null;
+      try {
+        source = extractCardSource(response.text);
+      } catch (err) {
+        if (!(err instanceof LlmError)) throw err;
+        unextractable = err;
+      }
+
+      record({
+        stopReason: stopReasonOf(response.finishReason, response.rawFinishReason),
+        sourceChars: source.length,
+        steps: response.steps,
+        toolCalls: response.toolCalls,
+        ...(unextractable ? { extractionError: unextractable.message } : {}),
+      });
+      return { response, source, unextractable };
+    },
+  );
 
   const stopReason = stopReasonOf(response.finishReason, response.rawFinishReason);
-
-  // Extraction reports an unresolvable reply by throwing; the observation is
-  // closed either way, so a failed extraction is still visible in the trace
-  // with the text that caused it.
-  let source = "";
-  let unextractable: LlmError | null = null;
-  try {
-    source = extractCardSource(response.text);
-  } catch (err) {
-    if (!(err instanceof LlmError)) throw err;
-    unextractable = err;
-  }
-
-  generation.end({
-    output: source || response.text,
-    usageDetails: usageDetails(response.usage),
-    metadata: {
-      stopReason,
-      sourceChars: source.length,
-      steps: response.steps,
-      toolCalls: response.toolCalls,
-      ...(unextractable ? { extractionError: unextractable.message } : {}),
-    },
-    ...(unextractable ? { level: "WARNING" as const } : {}),
-  });
   if (hitTokenCap(response.finishReason, response.rawFinishReason)) {
     throw new LlmError(
       502,
