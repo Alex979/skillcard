@@ -30,11 +30,12 @@ import {
   hitTokenCap,
   LlmError,
   stopReasonOf,
+  type AnthropicCallOptions,
 } from "./llm";
 import { loadPrompt, renderComponentCatalogue, viewKitSource } from "./prompts";
 import { validateMeta, type CardRegistry, type IndexedCard } from "./decks";
 import { CardCompileError, compileCard, type CompiledCard } from "./cardBuild";
-import { noopTrace, usageDetails, type TraceSpan } from "./telemetry";
+import { traced } from "./telemetry";
 
 /**
  * The two-stage generation pipeline (SPEC §6):
@@ -127,18 +128,41 @@ export function supportsEffort(model: string = generateModelId()): boolean {
   return !/^claude-haiku/i.test(model);
 }
 
+export const THINKING_MODES = ["summarized", "omitted", "disabled"] as const;
+export type ThinkingMode = (typeof THINKING_MODES)[number];
+
 /**
- * The `thinking` parameter is **never sent** by default — every model runs its
- * native default (adaptive on Opus and Sonnet, always-on for Fable, off for
- * Haiku), which is what keeps the same code working across tiers.
+ * What the model does with its reasoning, and whether anyone gets to see it.
  *
- * `SKILLCARD_GENERATE_THINKING=disabled` is the escape hatch that forces
- * `{ type: "disabled" }` back on, for a model where reasoning is eating the
- * output budget and effort alone cannot fix it. Any other value (including
- * `default` and unset) omits the parameter.
+ * Thinking itself is not the question — on the Opus and Sonnet tiers it is
+ * adaptive and on by default, and it is billed as output tokens either way.
+ * What `display` controls is whether the reasoning comes *back*: the API
+ * defaults to `"omitted"`, which returns thinking blocks with empty text. That
+ * default is why reasoning never appeared in a trace no matter how the tracing
+ * was wired — there was nothing in the response to record.
+ *
+ * `summarized` is the default here because the tool loop in
+ * {@link implementCard} is the one place where "what was the model thinking
+ * between step 2 and step 3" is the whole question. It is a summary, not raw
+ * chain-of-thought, and it changes neither token counts nor cost.
+ *
+ * `SKILLCARD_GENERATE_THINKING` overrides: `omitted` keeps thinking on but
+ * hidden (the old behaviour), `disabled` turns it off entirely for a model where
+ * reasoning is eating the output budget and effort alone cannot fix it.
  */
-export function disablesThinking(): boolean {
-  return process.env.SKILLCARD_GENERATE_THINKING?.trim().toLowerCase() === "disabled";
+export function thinkingMode(): ThinkingMode {
+  const raw = process.env.SKILLCARD_GENERATE_THINKING?.trim().toLowerCase();
+  return THINKING_MODES.includes(raw as ThinkingMode)
+    ? (raw as ThinkingMode)
+    : "summarized";
+}
+
+/** {@link thinkingMode} as the provider's `thinking` parameter. */
+function thinkingOption(): AnthropicCallOptions["thinking"] {
+  const mode = thinkingMode();
+  return mode === "disabled"
+    ? { type: "disabled" }
+    : { type: "adaptive", display: mode };
 }
 
 /** A 400 naming a parameter this model will not accept. */
@@ -158,14 +182,14 @@ interface Knobs {
 
 /**
  * The provider options for a call, given which knobs survived. `effort` becomes
- * `output_config.effort` on the wire; `thinking` is only ever sent as
- * `{ type: "disabled" }`, and only when {@link disablesThinking} asks for it —
- * omitting the parameter is what lets every tier run its native default.
+ * `output_config.effort` on the wire; `thinking` carries {@link thinkingMode}.
+ * Dropping the `thinking` knob falls back to omitting the parameter entirely,
+ * which is what lets a tier that rejects it run its native default.
  */
 function knobOptions(knobs: Knobs) {
   return anthropicProviderOptions({
     ...(knobs.effort ? { effort: generateEffort() } : {}),
-    ...(knobs.thinking ? { thinking: { type: "disabled" as const } } : {}),
+    ...(knobs.thinking ? { thinking: thinkingOption() } : {}),
   });
 }
 
@@ -181,7 +205,7 @@ async function sendWithParamFallbacks<T>(
   model: string,
   send: (knobs: Knobs) => Promise<T>,
 ): Promise<T> {
-  let knobs: Knobs = { effort: supportsEffort(model), thinking: disablesThinking() };
+  let knobs: Knobs = { effort: supportsEffort(model), thinking: true };
   for (;;) {
     try {
       return await send(knobs);
@@ -196,9 +220,10 @@ async function sendWithParamFallbacks<T>(
       }
       if (knobs.thinking && rejects(err, /thinking/i)) {
         console.warn(
-          `[skillcard] ${model} rejected thinking:{type:"disabled"} — retrying ` +
-            `with the model's default. Unset SKILLCARD_GENERATE_THINKING to skip ` +
-            `this round trip. (${(err as Error).message})`,
+          `[skillcard] ${model} rejected the thinking parameter — retrying with ` +
+            `the model's default (reasoning will not appear in traces). Set ` +
+            `SKILLCARD_GENERATE_THINKING=omitted to skip this round trip. ` +
+            `(${(err as Error).message})`,
         );
         knobs = { ...knobs, thinking: false };
         continue;
@@ -378,16 +403,10 @@ async function askForJson<T>(opts: {
   prompt: string;
   schema: Record<string, unknown>;
   what: string;
-  /** Observation name for this planning call, e.g. `brief-writer`. */
+  /** Span name for this planning call, e.g. `brief-writer`. */
   name: string;
-  trace?: TraceSpan;
 }): Promise<T> {
   const model = generateModelId();
-  const generation = (opts.trace ?? noopTrace).generation(opts.name, {
-    model,
-    input: opts.prompt,
-    modelParameters: { maxTokens: PLAN_MAX_TOKENS, effort: generateEffort() },
-  });
 
   const unusable = (truncated: boolean, stopReason: string | null) =>
     new LlmError(
@@ -400,48 +419,42 @@ async function askForJson<T>(opts: {
           `${stopReason}). Try again, or shorten the prompt.`,
     );
 
-  let text: string;
-  let stopReason: string | null;
-  let truncated: boolean;
-  let usage: LanguageModelUsage | undefined;
-  try {
-    const response = await sendWithParamFallbacks(model, (knobs) =>
-      generateText({
-        model: getModel(model),
-        maxOutputTokens: PLAN_MAX_TOKENS,
-        // The constrained schema rides on `output_config.format` and is never
-        // optional here; only `effort` is dropped when a model refuses it.
-        output: Output.object({
-          schema: jsonSchema<T>(opts.schema as unknown as JSONSchema7),
+  // The prompt, response, tokens and cost are all recorded by `@ai-sdk/otel` on
+  // the spans it creates inside this one. What it cannot know is which stage of
+  // the pipeline this call is, which is the only reason this span exists.
+  const { text, stopReason, truncated } = await traced(
+    opts.name,
+    { effort: generateEffort() },
+    async (record) => {
+      const response = await sendWithParamFallbacks(model, (knobs) =>
+        generateText({
+          model: getModel(model),
+          maxOutputTokens: PLAN_MAX_TOKENS,
+          // The constrained schema rides on `output_config.format` and is never
+          // optional here; only `effort` is dropped when a model refuses it.
+          output: Output.object({
+            schema: jsonSchema<T>(opts.schema as unknown as JSONSchema7),
+          }),
+          messages: [{ role: "user", content: opts.prompt }],
+          providerOptions: knobOptions(knobs),
         }),
-        messages: [{ role: "user", content: opts.prompt }],
-        providerOptions: knobOptions(knobs),
-      }),
-    );
-    text = response.text;
-    stopReason = stopReasonOf(response.finishReason, response.rawFinishReason);
-    truncated = hitTokenCap(response.finishReason, response.rawFinishReason);
-    usage = response.usage;
-  } catch (err) {
-    if (NoObjectGeneratedError.isInstance(err)) {
-      const reason = stopReasonOf(err.finishReason);
-      generation.end({
-        output: err.text ?? "",
-        usageDetails: usageDetails(err.usage),
-        metadata: { stopReason: reason },
+      ).catch((err: unknown) => {
+        if (NoObjectGeneratedError.isInstance(err)) {
+          throw unusable(hitTokenCap(err.finishReason), stopReasonOf(err.finishReason));
+        }
+        throw err;
       });
-      throw unusable(hitTokenCap(err.finishReason), reason);
-    }
-    generation.fail(err);
-    generation.end();
-    throw err;
-  }
 
-  generation.end({
-    output: text,
-    usageDetails: usageDetails(usage),
-    metadata: { stopReason },
-  });
+      const reason = stopReasonOf(response.finishReason, response.rawFinishReason);
+      record({ stopReason: reason });
+      return {
+        text: response.text,
+        stopReason: reason,
+        truncated: hitTokenCap(response.finishReason, response.rawFinishReason),
+      };
+    },
+  );
+
   try {
     return JSON.parse(text) as T;
   } catch {
@@ -522,7 +535,6 @@ export async function writeBrief(opts: {
   userPrompt: string;
   deckId: string;
   registry: CardRegistry;
-  trace?: TraceSpan;
 }): Promise<CardBrief> {
   const prompt = loadPrompt("brief-writer", {
     userPrompt: opts.userPrompt,
@@ -534,7 +546,6 @@ export async function writeBrief(opts: {
     schema: BRIEF_SCHEMA,
     what: "brief writer",
     name: "brief-writer",
-    trace: opts.trace,
   });
   return normalizeBrief(raw);
 }
@@ -546,7 +557,6 @@ export async function writeBrief(opts: {
 export async function planDeck(opts: {
   userPrompt: string;
   deckId?: string;
-  trace?: TraceSpan;
 }): Promise<DeckPlan> {
   const prompt = loadPrompt("deck-orchestrator", {
     userPrompt: opts.userPrompt,
@@ -560,7 +570,6 @@ export async function planDeck(opts: {
     schema: DECK_PLAN_SCHEMA,
     what: "deck orchestrator",
     name: "deck-orchestrator",
-    trace: opts.trace,
   });
 
   const cards = Array.isArray(raw.cards) ? raw.cards : [];
@@ -858,12 +867,14 @@ const VIEW_COMPONENT_SCHEMA = {
  * thousand tokens; a guessed prop name costs a compile failure and a whole
  * repair round.
  *
- * `trace` is the implementation generation observation, closed over so each
- * lookup lands under the model call that asked for it. The executor never
- * throws — an unknown name comes back *as the tool result*, listing the valid
- * ones, so the model corrects itself on the next step.
+ * The executor never throws — an unknown name comes back *as the tool result*,
+ * listing the valid ones, so the model corrects itself on the next step.
+ *
+ * Lookups are not traced here: `@ai-sdk/otel` already emits an `execute_tool
+ * view_component` span per call, carrying the arguments and the returned source,
+ * under the step that asked for it.
  */
-export function viewComponentTool(trace: TraceSpan) {
+export function viewComponentTool() {
   return tool({
     description:
       "Read the full source of one @skillcard/kit export (component, hook or " +
@@ -872,21 +883,7 @@ export function viewComponentTool(trace: TraceSpan) {
     inputSchema: jsonSchema<{ name: string }>(
       VIEW_COMPONENT_SCHEMA as unknown as JSONSchema7,
     ),
-    execute: ({ name }) => {
-      const span = trace.child("view_component", { input: { name } });
-      const result = viewKitSource(name);
-      span.end({
-        output: result.text,
-        metadata: {
-          resolved: result.name ?? null,
-          path: result.path ?? null,
-          chars: result.text.length,
-          ok: result.ok,
-        },
-        ...(result.ok ? {} : { level: "WARNING" as const }),
-      });
-      return result.text;
-    },
+    execute: ({ name }) => viewKitSource(name).text,
   });
 }
 
@@ -904,7 +901,6 @@ export async function implementCard(opts: {
   /** The `card.tsx` being repaired, when this is a fix rather than a first pass. */
   previousSource?: string;
   complaint?: string;
-  trace?: TraceSpan;
 }): Promise<string> {
   const example = exampleFor(opts.registry, opts.brief.archetype);
   const prompt = loadPrompt("card-generator", {
@@ -917,77 +913,59 @@ export async function implementCard(opts: {
   });
 
   const model = generateModelId();
-  const generation = (opts.trace ?? noopTrace).generation(
+  const tools: ToolSet = { view_component: viewComponentTool() };
+
+  const { response, source, unextractable } = await traced(
     opts.previousSource ? "card-fix" : "card-implementation",
     {
-      model,
-      input: prompt,
-      modelParameters: {
-        maxTokens: implementationMaxTokens(),
-        effort: generateEffort(),
-      },
-      metadata: {
-        archetype: opts.brief.archetype,
-        exampleArchetype: example.archetype,
-        exampleFormat: example.format,
-        ...(opts.complaint ? { complaint: opts.complaint } : {}),
-      },
+      effort: generateEffort(),
+      archetype: opts.brief.archetype,
+      exampleArchetype: example.archetype,
+      exampleFormat: example.format,
+      ...(opts.complaint ? { complaint: opts.complaint } : {}),
+    },
+    async (record) => {
+      const response: ModelReply = await sendWithParamFallbacks(model, (knobs) =>
+        // Streamed, then reassembled: a card at full budget on a thinking model
+        // is a long-running request, and those must be streamed. Nothing is
+        // forwarded to the client — the caller wants the whole document.
+        collectStream({
+          model: getModel(model),
+          maxOutputTokens: implementationMaxTokens(),
+          messages: [{ role: "user", content: prompt }],
+          providerOptions: knobOptions(knobs),
+          tools,
+          // Without a stop condition the SDK would answer the first tool call
+          // and stop; with it the model can look things up and then write the
+          // card.
+          stopWhen: stepCountIs(MAX_IMPLEMENTATION_STEPS),
+        }),
+      );
+
+      // Extraction reports an unresolvable reply by throwing. It is caught so a
+      // failed extraction is still recorded on the span with the reply that
+      // caused it, rather than losing the span to the throw.
+      let source = "";
+      let unextractable: LlmError | null = null;
+      try {
+        source = extractCardSource(response.text);
+      } catch (err) {
+        if (!(err instanceof LlmError)) throw err;
+        unextractable = err;
+      }
+
+      record({
+        stopReason: stopReasonOf(response.finishReason, response.rawFinishReason),
+        sourceChars: source.length,
+        steps: response.steps,
+        toolCalls: response.toolCalls,
+        ...(unextractable ? { extractionError: unextractable.message } : {}),
+      });
+      return { response, source, unextractable };
     },
   );
 
-  // One tool set for the whole call, so every lookup — including the ones a
-  // `sendWithParamFallbacks` retry repeats — hangs off this generation.
-  const tools: ToolSet = { view_component: viewComponentTool(generation) };
-
-  let response: ModelReply;
-  try {
-    response = await sendWithParamFallbacks(model, (knobs) =>
-      // Streamed, then reassembled: a card at full budget on a thinking model
-      // is a long-running request, and those must be streamed. Nothing is
-      // forwarded to the client — the caller wants the whole document.
-      collectStream({
-        model: getModel(model),
-        maxOutputTokens: implementationMaxTokens(),
-        messages: [{ role: "user", content: prompt }],
-        providerOptions: knobOptions(knobs),
-        tools,
-        // Without a stop condition the SDK would answer the first tool call and
-        // stop; with it the model can look things up and then write the card.
-        stopWhen: stepCountIs(MAX_IMPLEMENTATION_STEPS),
-      }),
-    );
-  } catch (err) {
-    generation.fail(err);
-    generation.end();
-    throw err;
-  }
-
   const stopReason = stopReasonOf(response.finishReason, response.rawFinishReason);
-
-  // Extraction reports an unresolvable reply by throwing; the observation is
-  // closed either way, so a failed extraction is still visible in the trace
-  // with the text that caused it.
-  let source = "";
-  let unextractable: LlmError | null = null;
-  try {
-    source = extractCardSource(response.text);
-  } catch (err) {
-    if (!(err instanceof LlmError)) throw err;
-    unextractable = err;
-  }
-
-  generation.end({
-    output: source || response.text,
-    usageDetails: usageDetails(response.usage),
-    metadata: {
-      stopReason,
-      sourceChars: source.length,
-      steps: response.steps,
-      toolCalls: response.toolCalls,
-      ...(unextractable ? { extractionError: unextractable.message } : {}),
-    },
-    ...(unextractable ? { level: "WARNING" as const } : {}),
-  });
   if (hitTokenCap(response.finishReason, response.rawFinishReason)) {
     throw new LlmError(
       502,

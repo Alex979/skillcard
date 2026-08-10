@@ -1,10 +1,14 @@
 /**
- * Live smoke test for the AI SDK migration.
+ * Live smoke test for the model paths and the tracing around them.
  *
  * Makes one real grading call and one real brief call **through the shipping
  * code paths** (`gradeAnswer`, `writeBrief` → `askForJson`), so the request
- * shape, the structured-output plumbing, the finish-reason mapping and the
- * usage accounting are all exercised against the actual API rather than a mock.
+ * shape, the structured-output plumbing, the finish-reason mapping and the usage
+ * accounting are all exercised against the actual API rather than a mock.
+ *
+ * Spans are captured in memory rather than sent anywhere, which makes this a
+ * test of the real telemetry pipeline: `@ai-sdk/otel` is registered exactly as
+ * the server registers it, so what prints below is what Logfire would receive.
  *
  *   bun run scripts/smoke-llm.ts
  *
@@ -12,65 +16,73 @@
  * and exits 0 — it is a smoke test, not a gate.
  */
 
+import {
+  InMemorySpanExporter,
+  SimpleSpanProcessor,
+} from "@opentelemetry/sdk-trace-base";
+import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
+import { configure } from "@pydantic/logfire-node";
+import { registerTelemetry } from "ai";
+import { OpenTelemetry } from "@ai-sdk/otel";
 import { gradeAnswer, modelId } from "../src/server/llm";
 import { generateEffort, generateModelId, writeBrief } from "../src/server/generate";
-import type { TraceSpan } from "../src/server/telemetry";
 import type { CardRegistry } from "../src/server/decks";
 
-interface Observed {
-  name: string;
-  stopReason?: unknown;
-  usage?: Record<string, number>;
-  outputChars?: number;
-  error?: string;
-}
+const spans = new InMemorySpanExporter();
 
 /**
- * A {@link TraceSpan} that records instead of exporting. The instrumentation
- * already carries the stop reason and the usage details, so listening to it is
- * how this script sees them without widening any public return type.
+ * The server's telemetry wiring, minus the export. `sendToLogfire: false` means
+ * no token is needed and nothing leaves the machine.
  */
-function recorder(into: Observed[]): TraceSpan {
-  const span: TraceSpan = {
-    child: () => span,
-    generation: (name, attributes) => {
-      const entry: Observed = { name };
-      into.push(entry);
-      const self: TraceSpan = {
-        child: () => self,
-        generation: () => self,
-        update: () => {},
-        fail: (err) => {
-          entry.error = err instanceof Error ? err.message : String(err);
-        },
-        end: (end) => {
-          const metadata = (end?.metadata ?? {}) as Record<string, unknown>;
-          if (metadata.stopReason !== undefined) entry.stopReason = metadata.stopReason;
-          if (end?.usageDetails) entry.usage = end.usageDetails as Record<string, number>;
-          if (typeof end?.output === "string") entry.outputChars = end.output.length;
-        },
-      };
-      void attributes;
-      return self;
-    },
-    update: () => {},
-    fail: () => {},
-    end: () => {},
-  };
-  return span;
+function installTracing(): void {
+  configure({
+    serviceName: "skillcard-smoke",
+    sendToLogfire: false,
+    additionalSpanProcessors: [new SimpleSpanProcessor(spans)],
+  });
+  registerTelemetry(new OpenTelemetry());
 }
 
-function report(label: string, model: string, observed: Observed[]): void {
+function attr(span: ReadableSpan, key: string): unknown {
+  return span.attributes[key];
+}
+
+/** Print the span tree produced since the last call, with its token counts. */
+function report(label: string, model: string): void {
+  const captured = spans.getFinishedSpans();
+  spans.reset();
+
   console.log(`\n${label}`);
   console.log(`  model        ${model}`);
-  for (const entry of observed) {
-    console.log(`  observation  ${entry.name}`);
-    console.log(`  stop reason  ${String(entry.stopReason ?? "(none)")}`);
-    console.log(`  usage        ${JSON.stringify(entry.usage ?? {})}`);
-    if (entry.outputChars !== undefined) {
-      console.log(`  output       ${entry.outputChars} chars`);
+
+  const byId = new Map(captured.map((s) => [s.spanContext().spanId, s]));
+  const depth = (span: ReadableSpan): number => {
+    let d = 0;
+    let cur: ReadableSpan | undefined = span;
+    while (cur?.parentSpanContext?.spanId) {
+      cur = byId.get(cur.parentSpanContext.spanId);
+      if (!cur) break;
+      d += 1;
     }
-    if (entry.error) console.log(`  error        ${entry.error}`);
+    return d;
+  };
+
+  // Ended spans arrive innermost-first; reverse so parents print above children.
+  for (const span of [...captured].reverse()) {
+    const input = attr(span, "gen_ai.usage.input_tokens");
+    const output = attr(span, "gen_ai.usage.output_tokens");
+    const finish = attr(span, "gen_ai.response.finish_reasons");
+    const tokens =
+      input === undefined && output === undefined
+        ? ""
+        : `  in=${String(input ?? 0)} out=${String(output ?? 0)}`;
+    const stop = finish === undefined ? "" : `  stop=${JSON.stringify(finish)}`;
+    console.log(`  ${"  ".repeat(depth(span))}${span.name}${tokens}${stop}`);
+  }
+
+  const roots = captured.filter((s) => !byId.has(s.parentSpanContext?.spanId ?? ""));
+  if (roots.length !== 1) {
+    console.log(`  WARNING      ${roots.length} root spans — expected exactly 1`);
   }
 }
 
@@ -83,37 +95,34 @@ async function main(): Promise<number> {
     return 0;
   }
 
+  installTracing();
+
   // 1. grade service: structured output against the raw GRADE_SCHEMA.
-  const gradeObserved: Observed[] = [];
   const grade = await gradeAnswer({
     rubric: "The answer must say that water boils at 100 degrees Celsius at sea level.",
     enrich: false,
     answer: "It boils at 100C.",
     title: "Boiling point of water",
-    trace: recorder(gradeObserved),
   });
-  report("grade (src/server/llm.ts → gradeAnswer)", modelId(), gradeObserved);
+  report("grade (src/server/llm.ts → gradeAnswer)", modelId());
   console.log(`  verdict      ${grade.verdict}`);
   console.log(`  feedback     ${grade.feedback.slice(0, 120)}`);
 
   // 2. generation pipeline: the brief writer, i.e. askForJson + effort.
-  const briefObserved: Observed[] = [];
   const emptyRegistry = { all: () => [] } as unknown as CardRegistry;
   const brief = await writeBrief({
     userPrompt: "One tiny flashcard on what a JavaScript Promise is.",
     deckId: "_smoke",
     registry: emptyRegistry,
-    trace: recorder(briefObserved),
   });
   report(
     `brief (src/server/generate.ts → askForJson, effort=${generateEffort()})`,
     generateModelId(),
-    briefObserved,
   );
   console.log(`  title        ${brief.title}`);
   console.log(`  archetype    ${brief.archetype} / ${brief.scheduling}`);
 
-  console.log("\nOK — both migrated paths returned usable results.");
+  console.log("\nOK — both paths returned usable results and traced correctly.");
   return 0;
 }
 

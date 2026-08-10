@@ -23,8 +23,10 @@ function listenUrls(port: number): string[] {
   return urls;
 }
 
-// Tracing is opt-in (LANGFUSE_* keys). Awaited here so the first request is
-// already instrumented; a failure to start leaves it off and boots anyway.
+// Tracing is opt-in (LOGFIRE_TOKEN). Awaited here so the first request is
+// already instrumented — and because registering the AI SDK's telemetry
+// integration must happen before any model call, not merely before the first
+// request. A failure to start leaves tracing off and boots anyway.
 await initTelemetry();
 
 const db = openDb();
